@@ -113,7 +113,6 @@ static ULONG STDMETHODCALLTYPE WiaEventCallback_Release(IWiaEventCallback* This)
 }
 
 // WIA Event callback function - called from a WIA thread - not the main thread
-// TODO: Add locking for device list iteration
 static HRESULT STDMETHODCALLTYPE WiaEventCallback_ImageEventCallback(IWiaEventCallback* This,
                                                                      const GUID* pEventGuid,
                                                                      BSTR bstrEventDescription,
@@ -126,19 +125,27 @@ static HRESULT STDMETHODCALLTYPE WiaEventCallback_ImageEventCallback(IWiaEventCa
 
     if (IsEqualGUID(pEventGuid, &WIA_EVENT_DEVICE_CONNECTED)) {
         WiaEventCallback* self = (WiaEventCallback*)This;
-        self->deviceList->deviceListUpToDate = FALSE;
-        AW_LOG_INFO(&self->deviceList->logger, "Device connected (WIA)");
+        AcquireSRWLockExclusive(&self->deviceList->openDevicesLock);
+        if (!self->deviceList->closing) {
+            self->deviceList->deviceListUpToDate = FALSE;
+            AW_LOG_INFO(&self->deviceList->logger, "Device connected (WIA)");
+        }
+        ReleaseSRWLockExclusive(&self->deviceList->openDevicesLock);
     } else if (IsEqualGUID(pEventGuid, &WIA_EVENT_DEVICE_DISCONNECTED)) {
         WiaEventCallback* self = (WiaEventCallback*)This;
-        MArrayEachPtr(self->deviceList->openDevices, it) {
-            AwDeviceWia* device = it.p;
-            HRESULT hr = VarBstrCmp(bstrDeviceID, device->deviceId, LOCALE_USER_DEFAULT, 0);
-            if (hr == VARCMP_EQ) {
-                 device->disconnected = TRUE;
+        AcquireSRWLockExclusive(&self->deviceList->openDevicesLock);
+        if (!self->deviceList->closing) {
+            MArrayEachPtr(self->deviceList->openDevices, it) {
+                AwWiaDevice* device = *it.p;
+                HRESULT hr = VarBstrCmp(bstrDeviceID, device->deviceId, LOCALE_USER_DEFAULT, 0);
+                if (hr == VARCMP_EQ) {
+                    device->disconnected = TRUE;
+                }
             }
+            self->deviceList->deviceListUpToDate = FALSE;
+            AW_LOG_INFO(&self->deviceList->logger, "Device disconnected (WIA)");
         }
-        self->deviceList->deviceListUpToDate = FALSE;
-        AW_LOG_INFO(&self->deviceList->logger, "Device disconnected (WIA)");
+        ReleaseSRWLockExclusive(&self->deviceList->openDevicesLock);
     }
 
     return S_OK;
@@ -214,6 +221,7 @@ cleanup:
 
 AwResult AwWiaDeviceList_Open(AwWiaDeviceList* self) {
     HRESULT hr = 0;
+    InitializeSRWLock(&self->openDevicesLock);
 
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
@@ -244,28 +252,63 @@ AwResult AwWiaDeviceList_Open(AwWiaDeviceList* self) {
 }
 
 AwResult AwWiaDeviceList_ReleaseList(AwWiaDeviceList* self) {
-    MArrayEachPtr(self->devices, it) {
-        if (it.p->deviceId) {
-            SysFreeString(it.p->deviceId); it.p->deviceId = NULL;
+    MArrayEachPtr(self->deviceList, it) {
+        SysFreeString(it.p->deviceId);
+    }
+    MArrayFree(self->allocator, self->deviceList);
+    return (AwResult){.code=AW_RESULT_OK};
+}
+
+static AwResult AwWiaDeviceList_CloseDeviceLocked(AwWiaDeviceList* self, AwDevice* device) {
+    AwWiaDevice* deviceWia = device->device;
+    if (deviceWia == NULL) {
+        return (AwResult){.code=AW_RESULT_OK};
+    }
+
+    if (deviceWia->device) {
+        deviceWia->device->lpVtbl->Release(deviceWia->device);
+        deviceWia->device = NULL;
+    }
+    if (deviceWia->deviceId) {
+        SysFreeString((BSTR)deviceWia->deviceId);
+        deviceWia->deviceId = NULL;
+    }
+
+    MArrayEachPtr(self->openDevices, it) {
+        if (*it.p == deviceWia) {
+            MArrayRemoveIndex(self->openDevices, it.i);
+            break;
         }
     }
-    MArrayInit(self->allocator, self->devices, 0);
+
+    MFree(self->allocator, deviceWia, sizeof(AwWiaDevice));
+    device->device = NULL;
     return (AwResult){.code=AW_RESULT_OK};
 }
 
 AwResult AwWiaDeviceList_Close(AwWiaDeviceList* self) {
+    MArrayEachPtr(self->eventListeners, it) {
+        IUnknown* eventObject = *it.p;
+        eventObject->lpVtbl->Release(eventObject);
+    }
+    MArrayFree(self->allocator, self->eventListeners);
+    self->eventListeners.data = NULL;
+
+    AcquireSRWLockExclusive(&self->openDevicesLock);
+    self->closing = TRUE;
+    while (MArraySize(self->openDevices) > 0) {
+        AwDevice device = {0};
+        device.device = MArrayLast(self->openDevices);
+        AwWiaDeviceList_CloseDeviceLocked(self, &device);
+    }
+    ReleaseSRWLockExclusive(&self->openDevicesLock);
+
     AwResult r = AwWiaDeviceList_ReleaseList(self);
     if (self->deviceMgr) {
         self->deviceMgr->lpVtbl->Release(self->deviceMgr);
         self->deviceMgr = NULL;
     }
 
-    MArrayEachPtr(self->eventListeners, it) {
-        IUnknown* eventObject = *it.p;
-        eventObject->lpVtbl->Release(eventObject);
-    }
-    MArrayFree(self->allocator, self->eventListeners);
-    MArrayFree(self->allocator, self->devices);
     MArrayFree(self->allocator, self->openDevices);
 
     if (self->comInitialized) {
@@ -277,7 +320,10 @@ AwResult AwWiaDeviceList_Close(AwWiaDeviceList* self) {
 }
 
 b32 AwWiaDeviceList_NeedsRefresh(AwWiaDeviceList* self) {
-    return (self->deviceListUpToDate == FALSE);
+    AcquireSRWLockShared(&self->openDevicesLock);
+    b32 needsRefresh = self->deviceListUpToDate == FALSE;
+    ReleaseSRWLockShared(&self->openDevicesLock);
+    return needsRefresh;
 }
 
 AwResult AwWiaDeviceList_RefreshList(AwWiaDeviceList* self, AwDeviceInfoArray* deviceList) {
@@ -304,7 +350,7 @@ AwResult AwWiaDeviceList_RefreshList(AwWiaDeviceList* self, AwDeviceInfoArray* d
     propSpec[3].ulKind = PRSPEC_PROPID;
     propSpec[3].propid = WIA_DIP_PNP_ID;
 
-    MArrayInit(self->allocator, self->devices, countElements);
+    MArrayInit(self->allocator, self->deviceList, countElements);
     for (ULONG i = 0; i < countElements; i++) {
         ULONG countFetched = 0;
         IWiaPropertyStorage* pWiaPropertyStorage = NULL;
@@ -319,11 +365,12 @@ AwResult AwWiaDeviceList_RefreshList(AwWiaDeviceList* self, AwDeviceInfoArray* d
             goto next;
         }
 
-        WiaDeviceInfo* wiaDeviceInfo = MArrayAddPtr(self->allocator, self->devices);
+        AwWiaDeviceInfo* wiaDeviceInfo = MArrayAddPtrZ(self->allocator, self->deviceList);
         AwDeviceInfo* deviceInfo = MArrayAddPtrZ(self->allocator, *deviceList);
         wiaDeviceInfo->deviceId = SysAllocString(propVar[0].bstrVal);
         deviceInfo->manufacturer = WinUtils_BSTRToUTF8(self->allocator, propVar[1].bstrVal);
         deviceInfo->product = WinUtils_BSTRToUTF8(self->allocator, propVar[2].bstrVal);
+        deviceInfo->locator = WinUtils_BSTRToUTF8(self->allocator, propVar[0].bstrVal);
 
         if (propVar[3].vt == VT_BSTR) {
             MStr pnpId = WinUtils_BSTRToUTF8(self->allocator, propVar[3].bstrVal);
@@ -335,7 +382,7 @@ AwResult AwWiaDeviceList_RefreshList(AwWiaDeviceList* self, AwDeviceInfoArray* d
         }
 
         deviceInfo->backendType = AW_BACKEND_WIA;
-        deviceInfo->device = wiaDeviceInfo;
+        deviceInfo->backendId = (u32)(self->deviceList.size - 1);
         AW_INFO_F("Found device: %.*s (%.*s)", deviceInfo->product.size, deviceInfo->product.str,
             deviceInfo->manufacturer.size, deviceInfo->manufacturer.str);
 
@@ -350,7 +397,9 @@ next:
             pWiaPropertyStorage = NULL;
         }
     }
+    AcquireSRWLockExclusive(&self->openDevicesLock);
     self->deviceListUpToDate = TRUE;
+    ReleaseSRWLockExclusive(&self->openDevicesLock);
 
 cleanup:
     if (pEnum) {
@@ -364,7 +413,7 @@ cleanup:
     }
 }
 
-static void* AwDeviceWia_ReallocBuffers(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize, size_t dataNewSize) {
+static void* AwWiaDevice_ReallocBuffers(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize, size_t dataNewSize) {
     size_t headerSize = 0;
     if (type == AW_BUFFER_IN) {
         headerSize = sizeof(WiaPtpRequest);
@@ -382,7 +431,7 @@ static void* AwDeviceWia_ReallocBuffers(AwDevice* self, AwBufferType type, void*
     return ((u8*)dataMem) + headerSize;
 }
 
-static void AwDeviceWia_FreeBuffers(AwDevice* self, AwBufferType type, void* dataMem, size_t dataSize) {
+static void AwWiaDevice_FreeBuffers(AwDevice* self, AwBufferType type, void* dataMem, size_t dataSize) {
     size_t headerSize = 0;
     if (type == AW_BUFFER_IN) {
         headerSize = sizeof(WiaPtpRequest);
@@ -396,7 +445,7 @@ static void AwDeviceWia_FreeBuffers(AwDevice* self, AwBufferType type, void* dat
     }
 }
 
-static AwResult AwDeviceWia_SendAndRecv(AwDevice* self, AwPtpRequestHeader* request, u8* dataIn, size_t dataInSize,
+static AwResult AwWiaDevice_SendAndRecv(AwDevice* self, AwPtpRequestHeader* request, u8* dataIn, size_t dataInSize,
                                          AwPtpResponseHeader* response, u8* dataOut, size_t dataOutSize,
                                          size_t* actualDataOutSize) {
     *actualDataOutSize = 0;
@@ -417,7 +466,7 @@ static AwResult AwDeviceWia_SendAndRecv(AwDevice* self, AwPtpRequestHeader* requ
     }
     requestData->NextPhase = request->NextPhase;
 
-    AwDeviceWia* wia = ((AwDevice*)self)->device;
+    AwWiaDevice* wia = ((AwDevice*)self)->device;
     DWORD dwActualDataOutSize = 0;
     WiaPtpResponse* responseData = (WiaPtpResponse*)(dataOut - sizeof(WiaPtpResponse));
     DWORD requestSize = (DWORD)(dataInSize + sizeof(WiaPtpRequest));
@@ -456,7 +505,10 @@ AwResult AwWiaDeviceList_OpenDevice(AwWiaDeviceList* self, AwDeviceInfo* deviceI
     IWiaItem* pWiaItemRoot = NULL;
     IWiaItemExtras* pWiaItemExtras = NULL;
 
-    WiaDeviceInfo* wiaDeviceInfo = deviceInfo->device;
+    if (deviceInfo->backendId >= self->deviceList.size) {
+        return (AwResult){.code = AW_RESULT_PARAM_ERROR};
+    }
+    AwWiaDeviceInfo* wiaDeviceInfo = &self->deviceList.data[deviceInfo->backendId];
 
     // Create device
     hr = self->deviceMgr->lpVtbl->CreateDevice(self->deviceMgr, (BSTR)wiaDeviceInfo->deviceId, &pWiaItemRoot);
@@ -471,23 +523,41 @@ AwResult AwWiaDeviceList_OpenDevice(AwWiaDeviceList* self, AwDeviceInfo* deviceI
     }
 
     // Store the interface pointer
-    AwDeviceWia* wiaDevice = MArrayAddPtr(self->allocator, self->openDevices);
+    AwWiaDevice* wiaDevice = MMallocZ(self->allocator, sizeof(AwWiaDevice));
+    if (!wiaDevice) {
+        hr = E_OUTOFMEMORY;
+        goto cleanup;
+    }
+    wiaDevice->deviceId = SysAllocString((BSTR)wiaDeviceInfo->deviceId);
+    if (!wiaDevice->deviceId) {
+        MFree(self->allocator, wiaDevice, sizeof(AwWiaDevice));
+        hr = E_OUTOFMEMORY;
+        goto cleanup;
+    }
     wiaDevice->device = pWiaItemExtras;
-    wiaDevice->deviceId = wiaDeviceInfo->deviceId;
     wiaDevice->disconnected = FALSE;
     wiaDevice->logger = self->logger;
+    AcquireSRWLockExclusive(&self->openDevicesLock);
+    if (self->closing) {
+        ReleaseSRWLockExclusive(&self->openDevicesLock);
+        SysFreeString((BSTR)wiaDevice->deviceId);
+        MFree(self->allocator, wiaDevice, sizeof(AwWiaDevice));
+        hr = E_ABORT;
+        goto cleanup;
+    }
+    MArrayAdd(self->allocator, self->openDevices, wiaDevice);
+    ReleaseSRWLockExclusive(&self->openDevicesLock);
 
-    (*deviceOut)->transport.reallocBuffer = AwDeviceWia_ReallocBuffers;
-    (*deviceOut)->transport.freeBuffer = AwDeviceWia_FreeBuffers;
-    (*deviceOut)->transport.sendAndRecv = AwDeviceWia_SendAndRecv;
+    (*deviceOut)->transport.reallocBuffer = AwWiaDevice_ReallocBuffers;
+    (*deviceOut)->transport.freeBuffer = AwWiaDevice_FreeBuffers;
+    (*deviceOut)->transport.sendAndRecv = AwWiaDevice_SendAndRecv;
     (*deviceOut)->transport.requiresSessionOpenClose = FALSE;
     (*deviceOut)->device = wiaDevice;
-    (*deviceOut)->deviceInfo = deviceInfo;
     (*deviceOut)->backendType = AW_BACKEND_WIA;
     (*deviceOut)->disconnected = FALSE;
     (*deviceOut)->logger = self->logger;
 
-    pWiaItemExtras = NULL; // Prevent release in cleanup, ownership is now with AwDeviceWia
+    pWiaItemExtras = NULL; // Prevent release in cleanup, ownership is now with AwWiaDevice
 
 cleanup:
     if (pWiaItemRoot) {
@@ -506,23 +576,13 @@ cleanup:
 }
 
 AwResult AwWiaDeviceList_CloseDevice(AwWiaDeviceList* self, AwDevice* device) {
-    AwDeviceWia* deviceWia = device->device;
-    if (deviceWia->device) {
-        deviceWia->device->lpVtbl->Release(deviceWia->device);
-        deviceWia->device = NULL;
-    }
-
-    MArrayEachPtr(self->openDevices, it) {
-        if (it.p == deviceWia) {
-            MArrayRemoveIndex(self->openDevices, it.i);
-            break;
-        }
-    }
-
-    return (AwResult){.code=AW_RESULT_OK};
+    AcquireSRWLockExclusive(&self->openDevicesLock);
+    AwResult result = AwWiaDeviceList_CloseDeviceLocked(self, device);
+    ReleaseSRWLockExclusive(&self->openDevicesLock);
+    return result;
 }
 
-AwResult AwWiaDeviceList_Reset(AwWiaDeviceList* self, AwDeviceWia* device) {
+AwResult AwWiaDeviceList_Reset(AwWiaDeviceList* self, AwWiaDevice* device) {
     DWORD dwActualDataOutSize = 0;
 
     u8* memIn = CoTaskMemAlloc(1000);

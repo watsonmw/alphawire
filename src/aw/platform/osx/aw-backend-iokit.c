@@ -7,6 +7,8 @@
 #include <mach/mach_error.h>
 
 #include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
 
 #include "mlib/mlib.h"
 #include "aw/aw-control.h"
@@ -295,8 +297,84 @@ AwResult AwIokitDeviceList_Open(AwIokitDeviceList* self) {
     return (AwResult){.code=AW_RESULT_OK};
 }
 
+AwResult AwIokitDeviceList_CloseDevice(AwIokitDeviceList* self, AwDevice* device) {
+    AW_TRACE("AwIokitDeviceList_CloseDevice");
+    AwIoKitDevice* deviceIokit = (AwIoKitDevice*)device->device;
+    if (deviceIokit == NULL) {
+        return (AwResult){.code=AW_RESULT_OK};
+    }
+
+    pthread_mutex_lock(&deviceIokit->eventLock);
+    deviceIokit->closing = TRUE;
+    b32 interruptPending = deviceIokit->interruptPending;
+    pthread_mutex_unlock(&deviceIokit->eventLock);
+
+    if (deviceIokit->ioUsbInterface) {
+        if (interruptPending) {
+            (*deviceIokit->ioUsbInterface)->AbortPipe(deviceIokit->ioUsbInterface, deviceIokit->usbInterrupt);
+        }
+    }
+
+    pthread_mutex_lock(&deviceIokit->eventLock);
+    while (deviceIokit->interruptPending) {
+        if (pthread_equal(pthread_self(), deviceIokit->eventThread)) {
+            pthread_mutex_unlock(&deviceIokit->eventLock);
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+            pthread_mutex_lock(&deviceIokit->eventLock);
+        } else {
+            pthread_cond_wait(&deviceIokit->eventCond, &deviceIokit->eventLock);
+        }
+    }
+    pthread_mutex_unlock(&deviceIokit->eventLock);
+
+    if (deviceIokit->asyncEventSource) {
+        CFRunLoopRemoveSource(deviceIokit->eventRunLoop, deviceIokit->asyncEventSource, kCFRunLoopDefaultMode);
+        CFRelease(deviceIokit->asyncEventSource);
+        deviceIokit->asyncEventSource = NULL;
+    }
+    if (deviceIokit->eventRunLoop) {
+        CFRelease(deviceIokit->eventRunLoop);
+        deviceIokit->eventRunLoop = NULL;
+    }
+
+    if (deviceIokit->ioUsbInterface) {
+        (*deviceIokit->ioUsbInterface)->USBInterfaceClose(deviceIokit->ioUsbInterface);
+        deviceIokit->ioUsbInterface = NULL;
+    }
+
+    if (deviceIokit->ioUsbDev) {
+        (*deviceIokit->ioUsbDev)->USBDeviceClose(deviceIokit->ioUsbDev);
+        deviceIokit->ioUsbDev = NULL;
+    }
+
+    // Clean up memory used for recv events
+    MMemFree(&deviceIokit->eventMem);
+
+    // Clean up event list
+    MArrayFree(deviceIokit->allocator, deviceIokit->eventList);
+
+    pthread_mutex_destroy(&deviceIokit->eventLock);
+    pthread_cond_destroy(&deviceIokit->eventCond);
+
+    MArrayEachPtr(self->openDevices, it) {
+        if (*it.p == deviceIokit) {
+            MArrayRemoveIndex(self->openDevices, it.i);
+            break;
+        }
+    }
+
+    MFree(self->allocator, deviceIokit, sizeof(AwIoKitDevice));
+    device->device = NULL;
+    return (AwResult){.code=AW_RESULT_OK};
+}
+
 AwResult AwIokitDeviceList_Close(AwIokitDeviceList* self) {
     AW_TRACE("AwIokitDeviceList_Close");
+    while (MArraySize(self->openDevices) > 0) {
+        AwDevice device = {0};
+        device.device = MArrayLast(self->openDevices);
+        AwIokitDeviceList_CloseDevice(self, &device);
+    }
     AwIokitDeviceList_ReleaseList(self);
     MArrayFree(self->allocator, self->openDevices);
     // Remove notifications
@@ -383,16 +461,18 @@ AwResult AwIokitDeviceList_RefreshList(AwIokitDeviceList* self, AwDeviceInfoArra
             goto nextFail;
         }
 
-        IOKitDeviceInfo* ioKitDevice = MArrayAddPtr(self->allocator, self->devices);
+        AwIOKitDeviceInfo* ioKitDevice = MArrayAddPtrZ(self->allocator, self->deviceList);
         AwDeviceInfo* device = MArrayAddPtrZ(self->allocator, *devices);
         ioKitDevice->deviceId = usbDevice;
         device->backendType = AW_BACKEND_IOKIT;
-        device->device = ioKitDevice;
+        device->backendId = (u32)(self->deviceList.size - 1);
 
         // Read USB Vendor ID + Product ID
-        kern_return_t kr = IORegistryEntryCreateCFProperties(usbDevice, &props, kCFAllocatorDefault, 0);
-        if (kr != KERN_SUCCESS) {
-            goto nextFail;
+        uint64_t registryEntryId;
+        if (IORegistryEntryGetRegistryEntryID(usbDevice, &registryEntryId) == KERN_SUCCESS) {
+            char locator[32];
+            snprintf(locator, sizeof(locator), "iokit:%016llx", (unsigned long long)registryEntryId);
+            device->locator = MStrMakeCopyCStr(self->allocator, locator);
         }
 
         CFNumberRef cfVid = (CFNumberRef)CFDictionaryGetValue(props, CFSTR(kUSBVendorID));
@@ -454,17 +534,15 @@ b32 AwIokitDeviceList_NeedsRefresh(AwIokitDeviceList* self) {
 AwResult AwIokitDeviceList_ReleaseList(AwIokitDeviceList* self) {
     AW_TRACE("AwIokitDeviceList_ReleaseList");
 
-    MArrayEach(self->devices, i) {
-        IOKitDeviceInfo* deviceInfo = self->devices.data + i;
-        IOObjectRelease(deviceInfo->deviceId);
-        deviceInfo->deviceId = 0;
+    MArrayEachPtr(self->deviceList, it) {
+        IOObjectRelease(it.p->deviceId);
     }
-    MArrayFree(self->allocator, self->devices);
+    MArrayFree(self->allocator, self->deviceList);
 
     return (AwResult){.code=AW_RESULT_OK};
 }
 
-static void* AwDeviceIokit_ReallocBuffer(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize, size_t dataNewSize) {
+static void* AwIoKitDevice_ReallocBuffer(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize, size_t dataNewSize) {
     size_t headerSize = sizeof(PTPContainerHeader);
     size_t dataSize = dataNewSize + headerSize;
     if (dataMem) {
@@ -475,7 +553,7 @@ static void* AwDeviceIokit_ReallocBuffer(AwDevice* self, AwBufferType type, void
     return ((u8*)dataMem) + headerSize;
 }
 
-static void AwDeviceIokit_FreeBuffer(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize) {
+static void AwIoKitDevice_FreeBuffer(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize) {
     size_t headerSize = sizeof(PTPContainerHeader);
     size_t dataSize = dataOldSize + headerSize;
     if (dataMem) {
@@ -484,10 +562,10 @@ static void AwDeviceIokit_FreeBuffer(AwDevice* self, AwBufferType type, void* da
     }
 }
 
-static AwResult AwDeviceIokit_SendAndRecv(AwDevice* self, AwPtpRequestHeader* request, u8* dataIn, size_t dataInSize,
+static AwResult AwIoKitDevice_SendAndRecv(AwDevice* self, AwPtpRequestHeader* request, u8* dataIn, size_t dataInSize,
                                            AwPtpResponseHeader* response, u8* dataOut, size_t dataOutSize,
                                            size_t* actualDataOutSize) {
-    AwDeviceIOKit * deviceIokit = self->device;
+    AwIoKitDevice * deviceIokit = self->device;
     IOReturn result;
 
     size_t requestSize = sizeof(PTPContainerHeader) + (request->NumParams * sizeof(u32));
@@ -598,11 +676,11 @@ static AwResult AwDeviceIokit_SendAndRecv(AwDevice* self, AwPtpRequestHeader* re
     }
 }
 
-static b32 AwDeviceIokit_Reset(AwDevice* dev) {
+static b32 AwIoKitDevice_Reset(AwDevice* dev) {
     if (!dev || !dev->device) {
         return FALSE;
     }
-    AwDeviceIOKit* d = (AwDeviceIOKit*)dev->device;
+    AwIoKitDevice* d = (AwIoKitDevice*)dev->device;
     if (!d || !d->ioUsbDev) {
         return FALSE;
     }
@@ -624,7 +702,7 @@ static b32 AwDeviceIokit_Reset(AwDevice* dev) {
     return (r == kIOReturnSuccess) ? TRUE : FALSE;
 }
 
-static b32 ReadEventFromBuffer(AwDeviceIOKit* dev, UInt32 transferred, AwPtpEvent* outEvent) {
+static b32 ReadEventFromBuffer(AwIoKitDevice* dev, UInt32 transferred, AwPtpEvent* outEvent) {
     MMemIO payloadRead;
     MMemInitRead(&payloadRead, dev->eventMem.mem, transferred);
 
@@ -647,13 +725,29 @@ static b32 ReadEventFromBuffer(AwDeviceIOKit* dev, UInt32 transferred, AwPtpEven
 
 static void HandleInterruptResponse(void *refcon, IOReturn result, void *arg0);
 
-static void NextInterruptRequest(AwDeviceIOKit* dev) {
-    // Perform interrupt transfer with a reasonable timeout
+static IOReturn QueueInterruptRequestLocked(AwIoKitDevice* dev) {
+    if (dev->closing || dev->interruptPending) {
+        return kIOReturnSuccess;
+    }
+
+    dev->interruptPending = TRUE;
     UInt32 capacity = dev->eventMem.capacity;
     IOReturn r = (*dev->ioUsbInterface)->ReadPipeAsync(
         dev->ioUsbInterface, dev->usbInterrupt,
         dev->eventMem.mem, capacity,
         HandleInterruptResponse, dev);
+
+    if (r != kIOReturnSuccess) {
+        dev->interruptPending = FALSE;
+        pthread_cond_broadcast(&dev->eventCond);
+    }
+    return r;
+}
+
+static void NextInterruptRequest(AwIoKitDevice* dev) {
+    pthread_mutex_lock(&dev->eventLock);
+    IOReturn r = QueueInterruptRequestLocked(dev);
+    pthread_mutex_unlock(&dev->eventLock);
 
     if (r != kIOReturnSuccess) {
         AW_LOG_WARNING_F(&dev->logger, "Queuing next interrupt transfer failed: %s (%08x)",
@@ -662,29 +756,48 @@ static void NextInterruptRequest(AwDeviceIOKit* dev) {
 }
 
 static void HandleInterruptResponse(void *refcon, IOReturn result, void *arg0) {
-    AwDeviceIOKit* dev = (AwDeviceIOKit*)refcon;
+    AwIoKitDevice* dev = (AwIoKitDevice*)refcon;
     UInt32 transferred = (UInt32)(uintptr_t)arg0;
+    pthread_mutex_lock(&dev->eventLock);
+    if (dev->closing) {
+        dev->interruptPending = FALSE;
+        pthread_cond_broadcast(&dev->eventCond);
+        pthread_mutex_unlock(&dev->eventLock);
+        return;
+    }
 
     // Add event to event list
     if (result == kIOReturnSuccess && transferred > 0) {
         AwPtpEvent tempEvent = {};
         if (ReadEventFromBuffer(dev, transferred, &tempEvent)) {
-            pthread_mutex_lock(&dev->eventLock);
             AwPtpEvent* event = MArrayAddPtr(dev->allocator, dev->eventList);
             *event = tempEvent;
-            pthread_mutex_unlock(&dev->eventLock);
         }
-        NextInterruptRequest(dev);
+        dev->interruptPending = FALSE;
+        IOReturn queueResult = QueueInterruptRequestLocked(dev);
+        if (queueResult != kIOReturnSuccess) {
+            AW_LOG_WARNING_F(&dev->logger, "Queuing next interrupt transfer failed: %s (%08x)",
+                IOReturnToString(queueResult), queueResult);
+        }
+        pthread_mutex_unlock(&dev->eventLock);
     } else {
-        AW_LOG_WARNING_F(&dev->logger, "Interrupt transfer failed: %s (%08x)", IOReturnToString(result), result);
-
-        if (result != kIOReturnNoDevice && result != kIOReturnNotAttached && result != kIOReturnAborted) {
-            NextInterruptRequest(dev);
+        dev->interruptPending = FALSE;
+        b32 shouldRetry = result != kIOReturnNoDevice && result != kIOReturnNotAttached && result != kIOReturnAborted;
+        IOReturn queueResult = kIOReturnSuccess;
+        if (shouldRetry) {
+            queueResult = QueueInterruptRequestLocked(dev);
         }
+        pthread_cond_broadcast(&dev->eventCond);
+        AW_LOG_WARNING_F(&dev->logger, "Interrupt transfer failed: %s (%08x)", IOReturnToString(result), result);
+        if (queueResult != kIOReturnSuccess) {
+            AW_LOG_WARNING_F(&dev->logger, "Queuing next interrupt transfer failed: %s (%08x)",
+                IOReturnToString(queueResult), queueResult);
+        }
+        pthread_mutex_unlock(&dev->eventLock);
     }
 }
 
-static b32 GetProcessedEvents(MAllocator *alloc, AwPtpEventArray *outEvents, AwDeviceIOKit *dev) {
+static b32 GetProcessedEvents(MAllocator *alloc, AwPtpEventArray *outEvents, AwIoKitDevice *dev) {
     b32 gotEvents = FALSE;
     pthread_mutex_lock(&dev->eventLock);
     if (MArraySize(dev->eventList) > 0) {
@@ -699,9 +812,9 @@ static b32 GetProcessedEvents(MAllocator *alloc, AwPtpEventArray *outEvents, AwD
     return gotEvents;
 }
 
-static AwResult AwDeviceIokit_ReadEvents(AwDevice* self, int timeoutMilliseconds, MAllocator* alloc,
+static AwResult AwIoKitDevice_ReadEvents(AwDevice* self, int timeoutMilliseconds, MAllocator* alloc,
                                          AwPtpEventArray* outEvents) {
-    AwDeviceIOKit* dev = self->device;
+    AwIoKitDevice* dev = self->device;
 
     if (outEvents == NULL) {
         return (AwResult){.code=AW_RESULT_PARAM_ERROR};
@@ -783,7 +896,10 @@ static char* USBDirectionAsStr(u8 direction) {
 
 AwResult AwIokitDeviceList_OpenDevice(AwIokitDeviceList* self, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
     AW_TRACE("AwIokitDeviceList_OpenDevice");
-    IOKitDeviceInfo* device = deviceInfo->device;
+    if (deviceInfo->backendId >= self->deviceList.size) {
+        return (AwResult){.code = AW_RESULT_PARAM_ERROR};
+    }
+    AwIOKitDeviceInfo* device = &self->deviceList.data[deviceInfo->backendId];
 
     IOCFPlugInInterface** usbDevicePlugin = NULL;
     io_service_t ioService = 0;
@@ -933,7 +1049,13 @@ AwResult AwIokitDeviceList_OpenDevice(AwIokitDeviceList* self, AwDeviceInfo* dev
             }
 
             // Store the interface pointer
-            AwDeviceIOKit *ioKitDevice = MArrayAddPtrZ(self->allocator, self->openDevices);
+            AwIoKitDevice *ioKitDevice = MMallocZ(self->allocator, sizeof(AwIoKitDevice));
+            if (!ioKitDevice) {
+                (*ioUsbInterface)->USBInterfaceClose(ioUsbInterface);
+                (*ioUsbInterface)->Release(ioUsbInterface);
+                goto fail;
+            }
+            MArrayAdd(self->allocator, self->openDevices, ioKitDevice);
             ioKitDevice->ioUsbDev = ioUsbDev;
             ioKitDevice->ioUsbInterface = ioUsbInterface;
             ioKitDevice->usbBulkIn = bulkIn;
@@ -944,28 +1066,47 @@ AwResult AwIokitDeviceList_OpenDevice(AwIokitDeviceList* self, AwDeviceInfo* dev
             ioKitDevice->logger = self->logger;
             ioKitDevice->allocator = self->allocator;
 
-            (*deviceOut)->transport.reallocBuffer = AwDeviceIokit_ReallocBuffer;
-            (*deviceOut)->transport.freeBuffer = AwDeviceIokit_FreeBuffer;
-            (*deviceOut)->transport.sendAndRecv = AwDeviceIokit_SendAndRecv;
-            (*deviceOut)->transport.reset = AwDeviceIokit_Reset;
-            (*deviceOut)->transport.readEvents = AwDeviceIokit_ReadEvents;
+            (*deviceOut)->transport.reallocBuffer = AwIoKitDevice_ReallocBuffer;
+            (*deviceOut)->transport.freeBuffer = AwIoKitDevice_FreeBuffer;
+            (*deviceOut)->transport.sendAndRecv = AwIoKitDevice_SendAndRecv;
+            (*deviceOut)->transport.reset = AwIoKitDevice_Reset;
+            (*deviceOut)->transport.readEvents = AwIoKitDevice_ReadEvents;
             (*deviceOut)->transport.requiresSessionOpenClose = TRUE;
             (*deviceOut)->transport.allocator = self->allocator;
             (*deviceOut)->logger = self->logger;
             (*deviceOut)->device = ioKitDevice;
-            (*deviceOut)->deviceInfo = deviceInfo;
             (*deviceOut)->backendType = AW_BACKEND_IOKIT;
             (*deviceOut)->disconnected = FALSE;
 
             // Start event processor
             pthread_mutex_init(&ioKitDevice->eventLock, NULL);
-            (*ioUsbInterface)->CreateInterfaceAsyncEventSource(ioUsbInterface, &ioKitDevice->asyncEventSource);
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), ioKitDevice->asyncEventSource, kCFRunLoopDefaultMode);
+            pthread_cond_init(&ioKitDevice->eventCond, NULL);
+            ioKitDevice->eventThread = pthread_self();
+            ioKitDevice->eventRunLoop = CFRetain(CFRunLoopGetCurrent());
+            IOReturn sourceResult = (*ioUsbInterface)->CreateInterfaceAsyncEventSource(
+                ioUsbInterface, &ioKitDevice->asyncEventSource);
+            if (sourceResult != kIOReturnSuccess || !ioKitDevice->asyncEventSource) {
+                AW_ERROR_F("Failed to create IOKit async event source: %s (%08x)",
+                    IOReturnToString(sourceResult), sourceResult);
+                if (interfaceIter) {
+                    IOObjectRelease(interfaceIter);
+                }
+                AwIokitDeviceList_CloseDevice(self, *deviceOut);
+                return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
+            }
+            CFRunLoopAddSource(ioKitDevice->eventRunLoop, ioKitDevice->asyncEventSource, kCFRunLoopDefaultMode);
 
             if (!ioKitDevice->eventMem.allocator) {
                 MMemInitAlloc(&ioKitDevice->eventMem, ioKitDevice->allocator, 1024);
             } else {
                 ioKitDevice->eventMem.size = 0;
+            }
+            if (!ioKitDevice->eventMem.mem) {
+                if (interfaceIter) {
+                    IOObjectRelease(interfaceIter);
+                }
+                AwIokitDeviceList_CloseDevice(self, *deviceOut);
+                return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
             }
             NextInterruptRequest(ioKitDevice);
 
@@ -988,42 +1129,6 @@ fail:
         (*ioUsbDev)->USBDeviceClose(ioUsbDev);
     }
     return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
-}
-
-AwResult AwIokitDeviceList_CloseDevice(AwIokitDeviceList* self, AwDevice* device) {
-    AW_TRACE("AwIokitDeviceList_CloseDevice");
-    AwDeviceIOKit* deviceIokit = device->device;
-
-    if (deviceIokit->ioUsbInterface) {
-        (*deviceIokit->ioUsbInterface)->AbortPipe(deviceIokit->ioUsbInterface, deviceIokit->usbInterrupt);
-        (*deviceIokit->ioUsbInterface)->USBInterfaceClose(deviceIokit->ioUsbInterface);
-        deviceIokit->ioUsbInterface = NULL;
-    }
-
-    if (deviceIokit->ioUsbDev) {
-        (*deviceIokit->ioUsbDev)->USBDeviceClose(deviceIokit->ioUsbDev);
-        deviceIokit->ioUsbDev = NULL;
-    }
-
-    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), deviceIokit->asyncEventSource, kCFRunLoopDefaultMode);
-    CFRelease(deviceIokit->asyncEventSource);
-
-    // Clean up memory used for recv events
-    MMemFree(&deviceIokit->eventMem);
-
-    // Clean up event list
-    MArrayFree(deviceIokit->allocator, deviceIokit->eventList);
-
-    pthread_mutex_destroy(&deviceIokit->eventLock);
-
-    MArrayEachPtr(self->openDevices, it) {
-        if (it.p == deviceIokit) {
-            MArrayRemoveIndex(self->openDevices, it.i);
-            break;
-        }
-    }
-
-    return (AwResult){.code=AW_RESULT_OK};
 }
 
 AwResult AwIokitDeviceList_Close_(AwBackend* backend) {

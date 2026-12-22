@@ -47,7 +47,8 @@ typedef struct AwDeviceInfo {
     u16 usbVID;
     u16 usbPID;
     u16 usbVersion;
-    void* device; // concrete backend device info - this is used to uniquely identify a connected device
+    MStr locator;  // locator for device that is stable between refreshes - backend specific format
+    u32 backendId; // internal backend id - up to the backend how to assign
 } AwDeviceInfo;
 
 typedef MArray(AwDeviceInfo) AwDeviceInfoArray;
@@ -59,7 +60,7 @@ typedef struct AwDevice {
     AwBackendType backendType;
     b32 disconnected;
     void* device; // concrete backend device - contains backend specific device data
-    AwDeviceInfo* deviceInfo;
+    AwDeviceInfo deviceInfo;
 } AwDevice;
 
 typedef MArray(AwDevice) AwDeviceArray;

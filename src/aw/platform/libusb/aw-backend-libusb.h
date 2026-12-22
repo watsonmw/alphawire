@@ -10,14 +10,14 @@ extern "C" {
 
 typedef struct {
     void* device; // libusb_device*
-} LibusbDeviceInfo;
+} AwLibusbDeviceInfo;
 
 typedef struct {
     void* device; // libusb_device*
     void* handle; // libusb_device_handle*
     AwUsbEndPoints usb;
     b32 disconnected;
-    // Request timeout - can be adjust before requests
+    // Request timeout - can be adjusted before requests
     u32 timeoutMilliseconds;
     MAllocator* allocator;
     AwLog logger;
@@ -30,11 +30,11 @@ typedef struct {
     b32 eventThreadStarted : 1;
     pthread_mutex_t eventLock;
     MArray(AwPtpEvent) eventList; // MArray of stored events
-} AwDeviceLibusb;
+} AwLibusbDevice;
 
 typedef struct {
-    MArray(LibusbDeviceInfo) devices;
-    MArray(AwDeviceLibusb) openDevices;
+    MArray(AwLibusbDeviceInfo) deviceList;
+    MArray(AwLibusbDevice*) openDevices;
     void* context; // libusb_context*
     int timeoutMilliseconds;
     MAllocator* allocator;

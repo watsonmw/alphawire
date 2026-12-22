@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <stdio.h>
 
 #include "mlib/mlib.h"
 #include "aw/aw-control.h"
@@ -26,7 +27,6 @@ static b32 CheckDeviceHasPtpEndPoints(AwLibusbDeviceList* self, libusb_device* d
             if (iface_desc->bInterfaceClass == USB_CLASS_STILL_IMAGE &&
                 iface_desc->bInterfaceSubClass == USB_SUBCLASS_STILL_IMAGE &&
                 iface_desc->bInterfaceProtocol == USB_PROTOCOL_PTP) {
-
 
                 hasPTP = TRUE;
                 for (int k = 0; k < iface_desc->bNumEndpoints; k++) {
@@ -70,6 +70,11 @@ AwResult AwLibusbDeviceList_Open(AwLibusbDeviceList* self) {
 
 AwResult AwLibusbDeviceList_Close(AwLibusbDeviceList* self) {
     AW_TRACE("AwLibusbDeviceList_Close");
+    while (MArraySize(self->openDevices) > 0) {
+        AwDevice temporaryDevice = {0};
+        temporaryDevice.device = MArrayLast(self->openDevices);
+        AwLibusbDeviceList_CloseDevice(self, &temporaryDevice);
+    }
     AwLibusbDeviceList_ReleaseList(self);
     if (self->openDevices.data) {
         MArrayFree(self->allocator, self->openDevices);
@@ -130,7 +135,7 @@ AwResult AwLibusbDeviceList_RefreshList(AwLibusbDeviceList* self, AwDeviceInfoAr
 
             libusb_close(handle);
 
-            LibusbDeviceInfo* libusbDeviceInfo = MArrayAddPtr(self->allocator, self->devices);
+            AwLibusbDeviceInfo* libusbDeviceInfo = MArrayAddPtr(self->allocator, self->deviceList);
             libusbDeviceInfo->device = libusb_ref_device(dev);
 
             AwDeviceInfo* deviceInfo = MArrayAddPtrZ(self->allocator, *devices);
@@ -141,7 +146,27 @@ AwResult AwLibusbDeviceList_RefreshList(AwLibusbDeviceList* self, AwDeviceInfoAr
             deviceInfo->usbPID = desc.idProduct;
             deviceInfo->usbVersion = desc.bcdUSB;
             deviceInfo->backendType = AW_BACKEND_LIBUSB;
-            deviceInfo->device = libusbDeviceInfo;
+            deviceInfo->backendId = self->deviceList.size - 1;
+
+            char locator[128];
+            u8 ports[8];
+            int portCount = libusb_get_port_numbers(dev, ports, sizeof(ports));
+            if (portCount > 0) {
+                size_t used = (size_t)snprintf(locator, sizeof(locator), "libusb:%04x:%04x:%u",
+                    desc.idVendor, desc.idProduct, libusb_get_bus_number(dev));
+                for (int portIndex = 0; portIndex < portCount && used < sizeof(locator); ++portIndex) {
+                    int written = snprintf(locator + used, sizeof(locator) - used, ".%u", ports[portIndex]);
+                    if (written < 0 || (size_t)written >= sizeof(locator) - used) {
+                        used = sizeof(locator);
+                    } else {
+                        used += (size_t)written;
+                    }
+                }
+            } else {
+                snprintf(locator, sizeof(locator), "libusb:%04x:%04x:%u:%u", desc.idVendor, desc.idProduct,
+                    libusb_get_bus_number(dev), libusb_get_device_address(dev));
+            }
+            deviceInfo->locator = MStrMakeCopyCStr(self->allocator, locator);
 
             AW_INFO_F("Found device: %.*s (%.*s)", deviceInfo->product.size, deviceInfo->product.str,
                 deviceInfo->manufacturer.size, deviceInfo->manufacturer.str);
@@ -154,14 +179,15 @@ AwResult AwLibusbDeviceList_RefreshList(AwLibusbDeviceList* self, AwDeviceInfoAr
 
 AwResult AwLibusbDeviceList_ReleaseList(AwLibusbDeviceList* self) {
     AW_TRACE("AwLibusbDeviceList_ReleaseList");
-    MArrayEachPtr(self->devices, it) {
-        libusb_unref_device((libusb_device*)it.p->device);
+    MArrayEachPtr(self->deviceList, it) {
+        AwLibusbDeviceInfo* deviceInfo = it.p;
+        libusb_unref_device((libusb_device*)deviceInfo->device);
     }
-    MArrayFree(self->allocator, self->devices);
+    MArrayFree(self->allocator, self->deviceList);
     return (AwResult){.code=AW_RESULT_OK};
 }
 
-static void* AwDeviceLibusb_ReallocBuffer(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize, size_t dataNewSize) {
+static void* AwLibusbDevice_ReallocBuffer(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize, size_t dataNewSize) {
     size_t headerSize = sizeof(PTPContainerHeader);
     size_t dataSize = dataNewSize + headerSize;
     if (dataMem) {
@@ -172,7 +198,7 @@ static void* AwDeviceLibusb_ReallocBuffer(AwDevice* self, AwBufferType type, voi
     return data + headerSize;
 }
 
-static void AwDeviceLibusb_FreeBuffer(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize) {
+static void AwLibusbDevice_FreeBuffer(AwDevice* self, AwBufferType type, void* dataMem, size_t dataOldSize) {
     size_t headerSize = sizeof(PTPContainerHeader);
     size_t dataSize = dataOldSize + headerSize;
     if (dataMem) {
@@ -181,8 +207,7 @@ static void AwDeviceLibusb_FreeBuffer(AwDevice* self, AwBufferType type, void* d
     }
 }
 
-static int BulkTransferOut(AwDeviceLibusb* device, u8* data, size_t transferLen, int* outTransferred)
-{
+static int BulkTransferOut(AwLibusbDevice* device, u8* data, size_t transferLen, int* outTransferred) {
     int totalTransferred = 0;
     int toTransfer = (int)transferLen;
     u8 endPoint = device->usb.bulkOut;
@@ -208,10 +233,10 @@ static int BulkTransferOut(AwDeviceLibusb* device, u8* data, size_t transferLen,
     return 0;
 }
 
-static AwResult AwDeviceLibusb_SendAndRecv(AwDevice* self, AwPtpRequestHeader* request, u8* dataIn, size_t dataInSize,
+static AwResult AwLibusbDevice_SendAndRecv(AwDevice* self, AwPtpRequestHeader* request, u8* dataIn, size_t dataInSize,
                                            AwPtpResponseHeader* response, u8* dataOut, size_t dataOutSize,
                                            size_t* actualDataOutSize) {
-    AwDeviceLibusb* deviceLibusb = self->device;
+    AwLibusbDevice* deviceLibusb = self->device;
     libusb_device_handle* handle = deviceLibusb->handle;
 
     size_t requestSize = sizeof(PTPContainerHeader) + (request->NumParams * sizeof(u32));
@@ -221,7 +246,7 @@ static AwResult AwDeviceLibusb_SendAndRecv(AwDevice* self, AwPtpRequestHeader* r
     requestData->code = request->OpCode;
     requestData->transactionId = request->TransactionId;
     u32* params = (u32*)(requestData + 1);
-    for (int i = 0; i < request->NumParams; i++) {
+    for (u32 i = 0; i < request->NumParams; i++) {
         params[i] = request->Params[i];
     }
 
@@ -259,7 +284,7 @@ static AwResult AwDeviceLibusb_SendAndRecv(AwDevice* self, AwPtpRequestHeader* r
         return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
     }
 
-    if (transferred < sizeof(PTPContainerHeader)) {
+    if (transferred < (int)sizeof(PTPContainerHeader)) {
         AW_ERROR_F("Incomplete PTP response received: got: %d expected >= %d", transferred, (int)sizeof(PTPContainerHeader));
         return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
     }
@@ -318,7 +343,7 @@ static AwResult AwDeviceLibusb_SendAndRecv(AwDevice* self, AwPtpRequestHeader* r
     int paramsSize = (int)responseContainer->length - (int)sizeof(PTPContainerHeader);
     response->NumParams = paramsSize / (int)sizeof(u32);
     u32* resParams = (u32*)(responseContainer + 1);
-    for (int i = 0; i < response->NumParams && i < PTP_MAX_PARAMS; i++) {
+    for (u32 i = 0; i < response->NumParams && i < PTP_MAX_PARAMS; i++) {
         response->Params[i] = resParams[i];
     }
 
@@ -329,8 +354,8 @@ static AwResult AwDeviceLibusb_SendAndRecv(AwDevice* self, AwPtpRequestHeader* r
     }
 }
 
-static b32 AwDeviceLibusb_Reset(AwDevice* self) {
-    AwDeviceLibusb* d = (AwDeviceLibusb*)self->device;
+static b32 AwLibusbDevice_Reset(AwDevice* self) {
+    AwLibusbDevice* d = (AwLibusbDevice*)self->device;
     int ok = 1;
     if (d->handle) {
         // Best-effort device reset; ignore errors on platforms that require re-enumeration
@@ -351,7 +376,7 @@ static b32 AwDeviceLibusb_Reset(AwDevice* self) {
     return ok ? TRUE : FALSE;
 }
 
-static b32 ReadEventFromBuffer(AwDeviceLibusb* dev, int transferred, AwPtpEvent* outEvent) {
+static b32 ReadEventFromBuffer(AwLibusbDevice* dev, int transferred, AwPtpEvent* outEvent) {
     MMemIO payloadRead;
     MMemInitRead(&payloadRead, dev->eventMem.mem, transferred);
 
@@ -374,7 +399,7 @@ static b32 ReadEventFromBuffer(AwDeviceLibusb* dev, int transferred, AwPtpEvent*
 
 // Background thread function for processing events
 static void* EventThreadProc(void* lpParameter) {
-    AwDeviceLibusb* dev = (AwDeviceLibusb*)lpParameter;
+    AwLibusbDevice* dev = (AwLibusbDevice*)lpParameter;
 
     while (!dev->eventThreadStop) {
         int transferred = 0;
@@ -414,9 +439,9 @@ static void* EventThreadProc(void* lpParameter) {
     return NULL;
 }
 
-static AwResult AwDeviceLibusb_ReadEvents(AwDevice* self, int timeoutMilliseconds, MAllocator* alloc,
+static AwResult AwLibusbDevice_ReadEvents(AwDevice* self, int timeoutMilliseconds, MAllocator* alloc,
                                           AwPtpEventArray* outEvents) {
-    AwDeviceLibusb* dev = self->device;
+    AwLibusbDevice* dev = self->device;
 
     if (outEvents == NULL) {
         return (AwResult){.code=AW_RESULT_UNSUPPORTED};
@@ -462,8 +487,11 @@ static AwResult AwDeviceLibusb_ReadEvents(AwDevice* self, int timeoutMillisecond
 
 AwResult AwLibusbDeviceList_OpenDevice(AwLibusbDeviceList* self, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
     AW_TRACE("AwLibusbDeviceList_OpenDevice");
-    LibusbDeviceInfo* info = deviceInfo->device;
-    libusb_device* dev = info->device;
+    if (deviceInfo->backendId >= self->deviceList.size) {
+        return (AwResult){.code = AW_RESULT_PARAM_ERROR};
+    }
+    AwLibusbDeviceInfo* libusbDeviceInfo = &self->deviceList.data[deviceInfo->backendId];
+    libusb_device* dev = libusbDeviceInfo->device;
     libusb_device_handle* handle = NULL;
 
     int r = libusb_open(dev, &handle);
@@ -490,7 +518,8 @@ AwResult AwLibusbDeviceList_OpenDevice(AwLibusbDeviceList* self, AwDeviceInfo* d
         return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
     }
 
-    AwDeviceLibusb* deviceLibusb = MArrayAddPtrZ(self->allocator, self->openDevices);
+    AwLibusbDevice* deviceLibusb = MMallocZ(self->allocator, sizeof(AwLibusbDevice));
+    MArrayAdd(self->allocator, self->openDevices, deviceLibusb);
     deviceLibusb->device = libusb_ref_device(dev);
     deviceLibusb->handle = handle;
     deviceLibusb->usb = endPoints;
@@ -502,18 +531,17 @@ AwResult AwLibusbDeviceList_OpenDevice(AwLibusbDeviceList* self, AwDeviceInfo* d
     deviceLibusb->eventThreadStop = FALSE;
     deviceLibusb->eventList.data = NULL;
 
-    (*deviceOut)->transport.reallocBuffer = AwDeviceLibusb_ReallocBuffer;
-    (*deviceOut)->transport.freeBuffer = AwDeviceLibusb_FreeBuffer;
-    (*deviceOut)->transport.sendAndRecv = AwDeviceLibusb_SendAndRecv;
-    (*deviceOut)->transport.reset = AwDeviceLibusb_Reset;
-    (*deviceOut)->transport.readEvents = AwDeviceLibusb_ReadEvents;
+    (*deviceOut)->transport.reallocBuffer = AwLibusbDevice_ReallocBuffer;
+    (*deviceOut)->transport.freeBuffer = AwLibusbDevice_FreeBuffer;
+    (*deviceOut)->transport.sendAndRecv = AwLibusbDevice_SendAndRecv;
+    (*deviceOut)->transport.reset = AwLibusbDevice_Reset;
+    (*deviceOut)->transport.readEvents = AwLibusbDevice_ReadEvents;
     (*deviceOut)->transport.requiresSessionOpenClose = TRUE;
     (*deviceOut)->transport.allocator = self->allocator;
     (*deviceOut)->logger = self->logger;
     (*deviceOut)->device = deviceLibusb;
     (*deviceOut)->backendType = AW_BACKEND_LIBUSB;
     (*deviceOut)->disconnected = FALSE;
-    (*deviceOut)->deviceInfo = deviceInfo;
 
     // Start event thread if allowed
     if (!self->backend->config.disallowSpawnEventThread) {
@@ -537,10 +565,7 @@ AwResult AwLibusbDeviceList_OpenDevice(AwLibusbDeviceList* self, AwDeviceInfo* d
     return (AwResult){.code=AW_RESULT_OK};
 }
 
-AwResult AwLibusbDeviceList_CloseDevice(AwLibusbDeviceList* self, AwDevice* device) {
-    AW_TRACE("AwLibusbDeviceList_CloseDevice");
-    AwDeviceLibusb* deviceLibusb = device->device;
-
+static void CloseDeviceLibusb(AwLibusbDeviceList* self, AwLibusbDevice* deviceLibusb) {
     // Stop event thread if running
     if (deviceLibusb->eventThreadStarted) {
         // Signal thread to stop
@@ -549,13 +574,11 @@ AwResult AwLibusbDeviceList_CloseDevice(AwLibusbDeviceList* self, AwDevice* devi
         // Wait for thread to exit
         pthread_join(deviceLibusb->eventThread, NULL);
 
-        // Clean up event list
-        if (deviceLibusb->eventList.data) {
-            MArrayFree(deviceLibusb->allocator, deviceLibusb->eventList);
-            deviceLibusb->eventList.data = NULL;
-        }
-
         pthread_mutex_destroy(&deviceLibusb->eventLock);
+    }
+
+    if (deviceLibusb->eventList.data) {
+        MArrayFree(deviceLibusb->allocator, deviceLibusb->eventList);
     }
 
     MMemFree(&deviceLibusb->eventMem);
@@ -571,11 +594,22 @@ AwResult AwLibusbDeviceList_CloseDevice(AwLibusbDeviceList* self, AwDevice* devi
     }
 
     MArrayEachPtr(self->openDevices, it) {
-        if (it.p == deviceLibusb) {
+        if (*it.p == deviceLibusb) {
             MArrayRemoveIndex(self->openDevices, it.i);
             break;
         }
     }
+    MFree(self->allocator, deviceLibusb, sizeof(AwLibusbDevice));
+}
+
+AwResult AwLibusbDeviceList_CloseDevice(AwLibusbDeviceList* self, AwDevice* device) {
+    AW_TRACE("AwLibusbDeviceList_CloseDevice");
+    AwLibusbDevice* deviceLibusb = device->device;
+    if (deviceLibusb == NULL) {
+        return (AwResult){.code=AW_RESULT_OK};
+    }
+
+    CloseDeviceLibusb(self, deviceLibusb);
     return (AwResult){.code=AW_RESULT_OK};
 }
 

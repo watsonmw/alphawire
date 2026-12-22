@@ -20,17 +20,16 @@ typedef struct AwUsbkBackend AwUsbkBackend;
 
 typedef struct {
     void* deviceId;
-} UsbkDeviceInfo;
+} AwUsbkDeviceInfo;
 
 typedef struct {
-    void* deviceId;
     void* usbHandle;
     u8 usbBulkIn;
     u8 usbBulkOut;
     u8 usbInterrupt;
     b32 disconnected;
     b32 transactionInvalid;
-    // Request timeout - can be adjust before requests
+    // Request timeout - can be adjusted before requests
     u32 timeoutMilliseconds;
     MAllocator* allocator;
     AwLog logger;
@@ -45,12 +44,12 @@ typedef struct {
     SRWLOCK eventLock;
     AwPtpEventArray eventList; // MArray of stored events
     AwUsbkBackend* backend;
-} PTPUsbkDeviceUsbk;
+} AwUsbkDevice;
 
 struct AwUsbkBackend {
-    MArray(UsbkDeviceInfo) deviceList;
+    MArray(AwUsbkDeviceInfo) deviceList;
     KLIB_VERSION libkVersion;
-    MArray(PTPUsbkDeviceUsbk) openDevices;
+    MArray(AwUsbkDevice*) openDevices;
     void* deviceListHandle; // USBK Device list handle
     u32 timeoutMilliseconds;
     MAllocator* allocator;

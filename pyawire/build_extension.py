@@ -233,7 +233,8 @@ typedef struct {
     u16 usbVID;
     u16 usbPID;
     u16 usbVersion;
-    void* device;
+    MStr locator;
+    u32 backendId;
 } AwDeviceInfo;
 
 typedef struct AwBackend AwBackend;
@@ -243,7 +244,7 @@ typedef struct AwDevice {
     AwBackendType backendType;
     b32 disconnected;
     void* device;
-    AwDeviceInfo* deviceInfo;
+    AwDeviceInfo deviceInfo;
 } AwDevice;
 
 typedef struct {
@@ -254,7 +255,7 @@ typedef struct {
 typedef struct {
     struct { size_t size; size_t capacity; AwDeviceInfo* data; } devices;
     struct { size_t size; size_t capacity; AwBackend* data; } backends;
-    struct { size_t size; size_t capacity; AwDevice* data; } openDevices;
+    struct { size_t size; size_t capacity; AwDevice** data; } openDevices;
     u32 timeoutMilliseconds;
     AwBackendConfig backendConfig;
     MAllocator* allocator;

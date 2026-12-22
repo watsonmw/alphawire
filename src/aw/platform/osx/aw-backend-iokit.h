@@ -4,6 +4,7 @@
 #include "aw/aw-const.h"
 
 #include <IOKit/usb/IOUSBLib.h>
+#include <pthread.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -11,7 +12,7 @@ extern "C" {
 
 typedef struct {
     io_object_t deviceId;
-} IOKitDeviceInfo;
+} AwIOKitDeviceInfo;
 
 typedef struct {
     IOUSBDeviceInterface** ioUsbDev;
@@ -27,13 +28,18 @@ typedef struct {
     MMemIO eventMem; // Event buffer for reading and parsing events (reused across calls)
     // Background event thread
     CFRunLoopSourceRef asyncEventSource;
+    CFRunLoopRef eventRunLoop;
     pthread_mutex_t eventLock;
+    pthread_cond_t eventCond;
+    pthread_t eventThread;
+    b32 interruptPending;
+    b32 closing;
     AwPtpEventArray eventList;
-} AwDeviceIOKit;
+} AwIoKitDevice;
 
 typedef struct {
-    MArray(IOKitDeviceInfo) devices;
-    MArray(AwDeviceIOKit) openDevices;
+    MArray(AwIOKitDeviceInfo) deviceList;
+    MArray(AwIoKitDevice*) openDevices;
     int timeoutMilliseconds;
     // Device attach notification
     IONotificationPortRef notifyPort;

@@ -14,7 +14,7 @@ extern "C" {
 
 typedef struct {
     void* deviceId;
-} WiaDeviceInfo;
+} AwWiaDeviceInfo;
 
 typedef struct {
     AwDeviceTransport transport;
@@ -22,14 +22,16 @@ typedef struct {
     void* deviceId;
     b32 disconnected;
     AwLog logger;
-} AwDeviceWia;
+} AwWiaDevice;
 
 typedef struct {
     IWiaDevMgr* deviceMgr;
-    MArray(WiaDeviceInfo) devices;
+    MArray(AwWiaDeviceInfo) deviceList;
     MArray(IUnknown*) eventListeners;
     b32 deviceListUpToDate;
-    MArray(AwDeviceWia) openDevices;
+    MArray(AwWiaDevice*) openDevices;
+    SRWLOCK openDevicesLock;
+    b32 closing;
     MAllocator* allocator;
     b32 comInitialized;
     AwLog logger;
@@ -39,7 +41,7 @@ AwResult AW_EXPORT AwWiaDeviceList_OpenBackend(AwBackend* backend);
 
 AW_EXPORT AwResult AwWiaDeviceList_Open(AwWiaDeviceList* self);
 AW_EXPORT AwResult AwWiaDeviceList_Close(AwWiaDeviceList* self);
-AW_EXPORT AwResult AwWiaDeviceList_Reset(AwWiaDeviceList* self, AwDeviceWia* device);
+AW_EXPORT AwResult AwWiaDeviceList_Reset(AwWiaDeviceList* self, AwWiaDevice* device);
 AW_EXPORT AwResult AwWiaDeviceList_RefreshList(AwWiaDeviceList* self, AwDeviceInfoArray* devices);
 AW_EXPORT AwResult AwWiaDeviceList_ReleaseList(AwWiaDeviceList* self);
 AW_EXPORT AwResult AwWiaDeviceList_OpenDevice(AwWiaDeviceList* self, AwDeviceInfo* deviceId, AwDevice** deviceOut);

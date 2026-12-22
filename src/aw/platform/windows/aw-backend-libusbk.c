@@ -30,6 +30,11 @@ AwResult AwUsbkDeviceList_Open(AwUsbkBackend* self) {
 
 AwResult AwUsbkDeviceList_Close(AwUsbkBackend* self) {
     AW_TRACE("AwUsbkDeviceList_Close");
+    while (MArraySize(self->openDevices) > 0) {
+        AwDevice device = {0};
+        device.device = MArrayLast(self->openDevices);
+        AwUsbkDeviceList_CloseDevice(self, &device);
+    }
     AwUsbkDeviceList_ReleaseList(self);
     MArrayFree(self->allocator, self->openDevices);
     if (self->hLib) {
@@ -134,7 +139,7 @@ static b32 CheckDeviceHasPtpEndPoints(AwUsbkBackend* self, KUSB_HANDLE usbHandle
     return hasPTP;
 }
 
-static AwResult IssueOverlappedEventRead(PTPUsbkDeviceUsbk* dev, MAllocator* alloc, UINT* transferred, BOOL* immediateResult) {
+static AwResult IssueOverlappedEventRead(AwUsbkDevice* dev, MAllocator* alloc, UINT* transferred, BOOL* immediateResult) {
     // Create event for async operation
     if (dev->eventsEvent == 0) {
         dev->eventsEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
@@ -170,7 +175,7 @@ static AwResult IssueOverlappedEventRead(PTPUsbkDeviceUsbk* dev, MAllocator* all
     }
 }
 
-static b32 ReadEventFromBuffer(PTPUsbkDeviceUsbk* dev, UINT transferred, AwPtpEvent* outEvent) {
+static b32 ReadEventFromBuffer(AwUsbkDevice* dev, UINT transferred, AwPtpEvent* outEvent) {
     MMemIO payloadRead;
     MMemInitRead(&payloadRead, dev->eventMem.mem, transferred);
 
@@ -193,7 +198,7 @@ static b32 ReadEventFromBuffer(PTPUsbkDeviceUsbk* dev, UINT transferred, AwPtpEv
 
 // Background thread function for processing events
 static DWORD WINAPI EventThreadProc(LPVOID lpParameter) {
-    PTPUsbkDeviceUsbk* dev = (PTPUsbkDeviceUsbk*)lpParameter;
+    AwUsbkDevice* dev = (AwUsbkDevice*)lpParameter;
 
     while (TRUE) {
         // Check if we should stop (use standard WaitForSingleObject for stop event)
@@ -254,7 +259,7 @@ static DWORD WINAPI EventThreadProc(LPVOID lpParameter) {
 }
 
 static AwResult AwDeviceUsbk_ReadEvents(AwDevice* self, int timeoutMilliseconds, MAllocator* alloc, AwPtpEventArray* outEvents) {
-    PTPUsbkDeviceUsbk* dev = self->device;
+    AwUsbkDevice* dev = self->device;
 
     if (outEvents == NULL) {
         return (AwResult){.code=AW_RESULT_UNSUPPORTED};
@@ -381,7 +386,6 @@ AwResult AwUsbkDeviceList_RefreshList(AwUsbkBackend* self, AwDeviceInfoArray* de
                         (PUCHAR)&deviceDescriptor,sizeof(USB_DEVICE_DESCRIPTOR), NULL)) {
                     AW_ERROR("Error getting device descriptor");
                     self->libk.UsbK_Free(usbHandle);
-                    self->libk.LstK_Free(deviceList);
                     return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
                 }
 
@@ -401,17 +405,23 @@ AwResult AwUsbkDeviceList_RefreshList(AwUsbkBackend* self, AwDeviceInfoArray* de
                         i32 length = *((u8*)&stringDescriptor);
                         WCHAR* wideString = (WCHAR*)(&stringDescriptor[2]);
 
-                        UsbkDeviceInfo *usbkDevice = MArrayAddPtr(self->allocator, self->deviceList);
+                        AwUsbkDeviceInfo* usbkDevice = MArrayAddPtrZ(self->allocator, self->deviceList);
                         AwDeviceInfo* device = MArrayAddPtrZ(self->allocator, *devices);
                         usbkDevice->deviceId = deviceInfo;
                         device->manufacturer = MStrMakeCopyCStr(self->allocator, deviceInfo->Mfg);
                         device->backendType = AW_BACKEND_LIBUSBK;
-                        device->device = usbkDevice;
+                        device->backendId = (u32)(self->deviceList.size - 1);
                         device->product = WinUtils_BSTRWithSizeToUTF8(self->allocator, wideString, length/2);
                         device->usbVID = deviceInfo->Common.Vid;
                         device->usbPID = deviceInfo->Common.Pid;
                         device->serial = MStrMakeCopyCStr(self->allocator, deviceInfo->SerialNumber);
                         device->usbVersion = deviceDescriptor.bcdUSB;
+                        char locator[KLST_STRING_MAX_LEN + 10];
+                        int locatorSize = snprintf(locator, sizeof(locator), "libusbk:%s",
+                            deviceInfo->Common.InstanceID);
+                        if (locatorSize > 0 && (size_t)locatorSize < sizeof(locator)) {
+                            device->locator = MStrMakeCopyLen(self->allocator, locator, (u32)locatorSize);
+                        }
 
                         AW_INFO_F("Found device: %.*s (%.*s)", device->product.size, device->product.str,
                             device->manufacturer.size, device->manufacturer.str);
@@ -445,10 +455,6 @@ AwResult AwUsbkDeviceList_ReleaseList(AwUsbkBackend* self) {
         self->deviceListHandle = NULL;
     }
 
-    MArrayEach(self->deviceList, i) {
-        UsbkDeviceInfo* deviceInfo = self->deviceList.data + i;
-        deviceInfo->deviceId = NULL;
-    }
     MArrayFree(self->allocator, self->deviceList);
 
     return (AwResult){.code=AW_RESULT_OK};
@@ -484,7 +490,7 @@ static AwResult AwDeviceUsbk_SendAndRecv(AwDevice* self, AwPtpRequestHeader* req
         return (AwResult){.code=AW_RESULT_PARAM_ERROR};
     }
 
-    PTPUsbkDeviceUsbk* deviceUsbk = self->device;
+    AwUsbkDevice* deviceUsbk = self->device;
     if (deviceUsbk->transactionInvalid) {
         return (AwResult){.code=AW_RESULT_CONNECTION_CLOSED};
     }
@@ -682,7 +688,7 @@ static AwResult AwDeviceUsbk_SendAndRecv(AwDevice* self, AwPtpRequestHeader* req
 }
 
 static b32 AwDeviceUsbk_Reset(AwDevice* device) {
-    PTPUsbkDeviceUsbk* deviceUsbk = device->device;
+    AwUsbkDevice* deviceUsbk = device->device;
     if (!deviceUsbk || !deviceUsbk->usbHandle) {
         return FALSE;
     }
@@ -802,7 +808,10 @@ static b32 FindBulkInOutEndpoints(AwUsbkBackend* self, KUSB_HANDLE usbHandle, UC
 
 AwResult AwUsbkDeviceList_OpenDevice(AwUsbkBackend* self, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
     AW_TRACE("AwUsbkDeviceList_OpenDevice");
-    UsbkDeviceInfo* device = deviceInfo->device;
+    if (deviceInfo->backendId >= self->deviceList.size) {
+        return (AwResult){.code = AW_RESULT_PARAM_ERROR};
+    }
+    AwUsbkDeviceInfo* device = &self->deviceList.data[deviceInfo->backendId];
     KLST_DEVINFO_HANDLE deviceInfoHandle = (KLST_DEVINFO_HANDLE)device->deviceId;
     KUSB_HANDLE usbHandle = NULL;
 
@@ -817,8 +826,12 @@ AwResult AwUsbkDeviceList_OpenDevice(AwUsbkBackend* self, AwDeviceInfo* deviceIn
         }
 
         // Store the interface pointer
-        PTPUsbkDeviceUsbk *usbkDevice = MArrayAddPtrZ(self->allocator, self->openDevices);
-        usbkDevice->deviceId = device->deviceId;
+        AwUsbkDevice *usbkDevice = MMallocZ(self->allocator, sizeof(AwUsbkDevice));
+        if (!usbkDevice) {
+            self->libk.UsbK_Free(usbHandle);
+            return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
+        }
+        MArrayAdd(self->allocator, self->openDevices, usbkDevice);
         usbkDevice->usbHandle = usbHandle;
         usbkDevice->usbBulkIn = bulkIn;
         usbkDevice->usbBulkOut = bulkOut;
@@ -840,7 +853,6 @@ AwResult AwUsbkDeviceList_OpenDevice(AwUsbkBackend* self, AwDeviceInfo* deviceIn
         (*deviceOut)->transport.requiresSessionOpenClose = TRUE;
         (*deviceOut)->logger = self->logger;
         (*deviceOut)->device = usbkDevice;
-        (*deviceOut)->deviceInfo = deviceInfo;
         (*deviceOut)->backendType = AW_BACKEND_LIBUSBK;
         (*deviceOut)->disconnected = FALSE;
 
@@ -877,7 +889,10 @@ AwResult AwUsbkDeviceList_OpenDevice(AwUsbkBackend* self, AwDeviceInfo* deviceIn
 
 AwResult AwUsbkDeviceList_CloseDevice(AwUsbkBackend* self, AwDevice* device) {
     AW_TRACE("AwUsbkDeviceList_CloseDevice");
-    PTPUsbkDeviceUsbk* deviceUsbk = device->device;
+    AwUsbkDevice* deviceUsbk = device->device;
+    if (deviceUsbk == NULL) {
+        return (AwResult){.code=AW_RESULT_OK};
+    }
 
     // Stop event thread if running
     if (deviceUsbk->eventThread) {
@@ -890,6 +905,7 @@ AwResult AwUsbkDeviceList_CloseDevice(AwUsbkBackend* self, AwDevice* device) {
         if (waitResult == WAIT_TIMEOUT) {
             AW_ERROR("Event thread did not exit in time, terminating");
             TerminateThread(deviceUsbk->eventThread, 1);
+            WaitForSingleObject(deviceUsbk->eventThread, INFINITE);
         }
 
         CloseHandle(deviceUsbk->eventThread);
@@ -915,11 +931,13 @@ AwResult AwUsbkDeviceList_CloseDevice(AwUsbkBackend* self, AwDevice* device) {
     }
 
     MArrayEachPtr(self->openDevices, it) {
-        if (it.p == deviceUsbk) {
+        if (*it.p == deviceUsbk) {
             MArrayRemoveIndex(self->openDevices, it.i);
             break;
         }
     }
+    MFree(self->allocator, deviceUsbk, sizeof(AwUsbkDevice));
+    device->device = NULL;
 
     return (AwResult){.code=AW_RESULT_OK};
 }

@@ -76,14 +76,11 @@ typedef struct {
 typedef struct {
     struct sockaddr_in from;
     MMemIO data;
-    MStrView location;
-    MStrView usn;
     int parsedBytes;
 } AwSdpRecvBuf;
 
 typedef struct {
-    MArray(AwDeviceInfo) deviceList;
-    MArray(AwIpDevice) openDevices;
+    MArray(AwIpDevice*) openDevices;
     MSock discoverySock;
     MArray(AwSdpRecvBuf) sdpRecvBuf;
     u64 discoveryStartTime;
@@ -108,8 +105,36 @@ static b32 AwIp_NeedsRefresh(AwPtpIpBackend* backend) {
     return FALSE;
 }
 
+static AwResult AwIp_CloseDevice(AwPtpIpBackend* backend, AwDevice* device) {
+    AW_TRACE("AwIp_CloseDevice");
+    AwIpDevice* dev = (AwIpDevice*)device->device;
+    if (dev == NULL) {
+        return (AwResult){.code=AW_RESULT_OK};
+    }
+    MSockClose(dev->dataSock);
+    MSockClose(dev->eventSock);
+
+    // Free event buffer if allocated
+    MMemFree(&dev->eventMem);
+
+    MArrayEachPtr(backend->openDevices, it) {
+        if (*it.p == dev) {
+            MArrayRemoveIndex(backend->openDevices, it.i);
+            break;
+        }
+    }
+    MFree(backend->allocator, dev, sizeof(AwIpDevice));
+    device->device = NULL;
+    return (AwResult){.code=AW_RESULT_OK};
+}
+
 static AwResult AwIp_Close(AwPtpIpBackend* backend) {
     AW_TRACE("AwIp_Close");
+    while (MArraySize(backend->openDevices) > 0) {
+        AwDevice device = {0};
+        device.device = MArrayLast(backend->openDevices);
+        AwIp_CloseDevice(backend, &device);
+    }
     AwIp_ReleaseList(backend);
     AwIp_ClearSdpRecvBufs(backend);
     MArrayFree(backend->allocator, backend->openDevices);
@@ -632,13 +657,16 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
 
     MMemFree(&in);
 
-    AwIpDevice* newDev = MArrayAddPtr(self->allocator, self->openDevices);
-    memset(newDev, 0, sizeof(AwIpDevice));
+    AwIpDevice* newDev = MMallocZ(self->allocator, sizeof(AwIpDevice));
+    if (!newDev) {
+        error.code = AW_RESULT_TRANSPORT_ERROR;
+        goto exitWithError;
+    }
     *newDev = dev;
+    MArrayAdd(self->allocator, self->openDevices, newDev);
     AwDevice* device = *deviceOut;
     device->backendType = AW_BACKEND_IP;
     device->device = newDev;
-    device->deviceInfo = deviceInfo;
     device->transport.allocator = self->allocator;
     device->transport.sendAndRecv = AwDeviceIp_SendAndRecv;
     device->transport.reallocBuffer = AwDeviceIp_ReallocBuffer;
@@ -657,24 +685,6 @@ exitWithError:
     MSockClose(dev.dataSock);
     MSockClose(dev.eventSock);
     return error;
-}
-
-static AwResult AwIp_CloseDevice(AwPtpIpBackend* backend, AwDevice* device) {
-    AW_TRACE("AwIp_CloseDevice");
-    AwIpDevice* dev = (AwIpDevice*)device->device;
-    MSockClose(dev->dataSock);
-    MSockClose(dev->eventSock);
-
-    // Free event buffer if allocated
-    MMemFree(&dev->eventMem);
-
-    MArrayEachPtr(backend->openDevices, it) {
-        if (it.p == dev) {
-            MArrayRemoveIndex(backend->openDevices, it.i);
-            break;
-        }
-    }
-    return (AwResult){.code=AW_RESULT_OK};
 }
 
 static AwResult AwIp_RefreshList(AwPtpIpBackend* self, AwDeviceInfoArray* deviceList) {
@@ -894,7 +904,11 @@ static b32 AddDeviceFromDiscoveryUrl(AwPtpIpBackend *self, AwDeviceInfoArray *de
                 HttpUrl hurl = {};
                 Http_ParseUrl(self->allocator, url, &hurl);
                 info->ipAddress = MStrMakeCopyLen(self->allocator, hurl.host.str, hurl.host.size);
-                info->device = (void*)info->ipAddress.str; // Store host as device data
+                char locator[512];
+                int stableIdSize = snprintf(locator, sizeof(locator), "ptpip:%.*s", hurl.host.size, hurl.host.str);
+                if (stableIdSize > 0 && (size_t)stableIdSize < sizeof(locator)) {
+                    info->locator = MStrMakeCopyLen(self->allocator, locator, (u32)stableIdSize);
+                }
                 Http_FreeUrl(self->allocator, &hurl);
                 foundDevice = TRUE;
             } else {

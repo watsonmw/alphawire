@@ -34,6 +34,23 @@ static AwBackendType sBackends[] = {
 #endif
 };
 
+static void CopyDeviceInfo(AwDeviceList* self, const AwDeviceInfo* src, AwDeviceInfo* dest) {
+    *dest = *src;
+    dest->manufacturer = MStrMakeCopyLen(self->allocator, src->manufacturer.str, src->manufacturer.size);
+    dest->product = MStrMakeCopyLen(self->allocator, src->product.str, src->product.size);
+    dest->serial = MStrMakeCopyLen(self->allocator, src->serial.str, src->serial.size);
+    dest->ipAddress = MStrMakeCopyLen(self->allocator, src->ipAddress.str, src->ipAddress.size);
+    dest->locator = MStrMakeCopyLen(self->allocator, src->locator.str, src->locator.size);
+}
+
+static void FreeDeviceInfo(AwDeviceList* self, AwDeviceInfo* deviceInfo) {
+    MStrFree(self->allocator, deviceInfo->manufacturer);
+    MStrFree(self->allocator, deviceInfo->product);
+    MStrFree(self->allocator, deviceInfo->serial);
+    MStrFree(self->allocator, deviceInfo->ipAddress);
+    MStrFree(self->allocator, deviceInfo->locator);
+}
+
 static AwBackend* AddBackendSlot(AwDeviceList* self, AwBackendType backendType) {
     AwBackend* backend = MArrayAddPtrZ(self->allocator, self->backends);
     backend->type = backendType;
@@ -63,7 +80,7 @@ b32 AwDeviceList_Open(AwDeviceList* self, MAllocator* allocator) {
                 if (result.code == AW_RESULT_OK) {
                     backendsOpened = TRUE;
                 } else {
-                    MArrayPop(self->backends);
+                    (void)MArrayPop(self->backends);
                 }
                 break;
 #endif
@@ -75,7 +92,7 @@ b32 AwDeviceList_Open(AwDeviceList* self, MAllocator* allocator) {
                 if (result.code == AW_RESULT_OK) {
                     backendsOpened = TRUE;
                 } else {
-                    MArrayPop(self->backends);
+                    (void)MArrayPop(self->backends);
                 }
 #endif
                 break;
@@ -87,7 +104,7 @@ b32 AwDeviceList_Open(AwDeviceList* self, MAllocator* allocator) {
                 if (result.code == AW_RESULT_OK) {
                     backendsOpened = TRUE;
                 } else {
-                    MArrayPop(self->backends);
+                    (void)MArrayPop(self->backends);
                 }
 #endif
                 break;
@@ -99,7 +116,7 @@ b32 AwDeviceList_Open(AwDeviceList* self, MAllocator* allocator) {
                 if (result.code == AW_RESULT_OK) {
                     backendsOpened = TRUE;
                 } else {
-                    MArrayPop(self->backends);
+                    (void)MArrayPop(self->backends);
                 }
 #endif
                 break;
@@ -111,7 +128,7 @@ b32 AwDeviceList_Open(AwDeviceList* self, MAllocator* allocator) {
                 if (result.code == AW_RESULT_OK) {
                     backendsOpened = TRUE;
                 } else {
-                    MArrayPop(self->backends);
+                    (void)MArrayPop(self->backends);
                 }
 #endif
                 break;
@@ -138,6 +155,7 @@ void AwDeviceList_ReleaseList(AwDeviceList* self, b32 free) {
         MStrFree(self->allocator, deviceInfo->product);
         MStrFree(self->allocator, deviceInfo->serial);
         MStrFree(self->allocator, deviceInfo->ipAddress);
+        MStrFree(self->allocator, deviceInfo->locator);
     }
     if (free) {
         MArrayFree(self->allocator, self->devices);
@@ -152,10 +170,11 @@ void AwDeviceList_ReleaseList(AwDeviceList* self, b32 free) {
 
 b32 AwDeviceList_Close(AwDeviceList* self) {
     AW_TRACE("AwDeviceList_Close");
-    AwDeviceList_ReleaseList(self, TRUE);
-    MArrayEachPtr(self->openDevices, it) {
-        AwDeviceList_CloseDevice(self, it.p);
+    while (MArraySize(self->openDevices) > 0) {
+        AwDevice* device = MArrayLast(self->openDevices);
+        AwDeviceList_CloseDevice(self, device);
     }
+    AwDeviceList_ReleaseList(self, TRUE);
     MArrayEachPtr(self->backends, backend) {
         backend.p->close(backend.p);
     }
@@ -221,14 +240,20 @@ AwResult AwDeviceList_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, A
         deviceInfo->manufacturer.size, deviceInfo->manufacturer.str);
 
     AwBackend* backend = AwDeviceList_GetBackend(self, deviceInfo->backendType);
-    AwDevice* device = MArrayAddPtrZ(self->allocator, self->openDevices);
-    device->deviceInfo = deviceInfo;
+    if (backend == NULL) {
+        return (AwResult){ .code = AW_RESULT_BACKEND_NOT_FOUND };
+    }
+
+    AwDevice* device = MMallocZ(self->allocator, sizeof(AwDevice));
+    MArrayAdd(self->allocator, self->openDevices, device);
+    device->backendType = deviceInfo->backendType;
     AwResult r = backend->openDevice(backend, deviceInfo, &device);
     if (r.code == AW_RESULT_OK) {
-        device->deviceInfo = deviceInfo;
+        CopyDeviceInfo(self, deviceInfo, &device->deviceInfo);
         *deviceOut = device;
     } else {
-        MArrayPop(self->openDevices);
+        (void)MArrayPop(self->openDevices);
+        MFree(self->allocator, device, sizeof(AwDevice));
     }
     return r;
 }
@@ -236,18 +261,27 @@ AwResult AwDeviceList_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, A
 AwResult AwDeviceList_CloseDevice(AwDeviceList* self, AwDevice* device) {
     AW_TRACE_F("AwDeviceList_CloseDevice: %p", device->device);
 
-    // Remove from list of open devices
+    size_t deviceIndex = MArraySize(self->openDevices);
     MArrayEachPtr(self->openDevices, it) {
-        if (it.p == device) {
-            MArrayRemoveIndex(self->openDevices, it.i);
+        if (*it.p == device) {
+            deviceIndex = it.i;
             break;
         }
     }
 
     // Tell the backend to close the device
     AwBackend* backend = AwDeviceList_GetBackend(self, device->backendType);
-    if (backend == NULL) {
-        return (AwResult){ .code = AW_RESULT_BACKEND_NOT_FOUND };
+    AwResult result;
+    if (backend == NULL || backend->closeDevice == NULL) {
+        result = (AwResult){ .code = AW_RESULT_BACKEND_NOT_FOUND };
+    } else {
+        result = backend->closeDevice(backend, device);
     }
-    return backend->closeDevice(backend, device);
+
+    if (deviceIndex < MArraySize(self->openDevices)) {
+        MArrayRemoveIndex(self->openDevices, deviceIndex);
+        FreeDeviceInfo(self, &device->deviceInfo);
+        MFree(self->allocator, device, sizeof(AwDevice));
+    }
+    return result;
 }

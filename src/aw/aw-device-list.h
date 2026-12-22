@@ -44,9 +44,8 @@ extern "C" {
 typedef struct AwDeviceList {
     AwDeviceInfoArray devices;
     MArray(AwBackend) backends;
-    MArray(AwDevice) openDevices;
-    // Set before calling When AwDeviceList_Open().  When et to 0 will block during device enumeration.
-    u32 timeoutMilliseconds;
+    MArray(AwDevice*) openDevices;
+    u32 timeoutMilliseconds; // Set before calling AwDeviceList_Open()
     AwBackendConfig backendConfig;
     MAllocator* allocator;
     AwLog logger;
@@ -86,6 +85,9 @@ AW_EXPORT b32 AwDeviceList_Close(AwDeviceList* self);
  * Blocking in most cases, but for the IP backend camera can take some time to response so response must
  * be polled.
  *
+ * NOTE: AwDeviceInfo pointers cannot be assumed to be stable across AwDeviceList_RefreshList() /
+ * AwDeviceList_PollUpdates() calls.
+ *
  * @param self A pointer to the AwDeviceList instance to be refreshed.
  * @return Returns TRUE (1) upon successful refresh of the device list.
  */
@@ -103,8 +105,9 @@ AW_EXPORT b32 AwDeviceList_RefreshList(AwDeviceList* self);
 AW_EXPORT b32 AwDeviceList_NeedsRefresh(AwDeviceList* self);
 
 /**
- * If AwDeviceList_RefreshList() starts a refresh in the background, use this function to check if polling for
- * updates is necessary (calls to AwDeviceList_PollUpdates() will add new devices found).
+ * Depending on the backend AwDeviceList_RefreshList() may start a refresh in the background / asynchronously, use
+ * this function to check if polling for updates is necessary (calls to AwDeviceList_PollUpdates() will add new
+ * devices found).
  *
  * @param self Pointer to the AwDeviceList instance to be checked.
  * @return TRUE if the list is currently being refreshed, FALSE otherwise.
@@ -112,8 +115,7 @@ AW_EXPORT b32 AwDeviceList_NeedsRefresh(AwDeviceList* self);
 AW_EXPORT b32 AwDeviceList_IsRefreshingList(AwDeviceList* self);
 
 /**
- * If AwDeviceList_RefreshList() start a refresh in the background, use this function to check if polling for
- * updates as necessary (calls to AwDeviceList_PollUpdates() will add new devices found).
+ * If a backend is asynchronously checking for devices, add any new device infos found.
  *
  * @param self Pointer to the AwDeviceList instance to be checked.
  * @return TRUE if a device was added
@@ -155,7 +157,7 @@ AW_EXPORT AwResult AwDeviceList_CloseDevice(AwDeviceList* self, AwDevice* device
  *
  * @param self A pointer to the AwDeviceList structure containing the list of backends.
  * @param backend The type of backend to be retrieved.
- * @return A pointer to the AwBackend of the specified type, or NULL if the backend is not available.
+ * @return A pointer to the AwBackend of the specified type, or NULL if the backend is unavailable.
  */
 AW_EXPORT AwBackend* AwDeviceList_GetBackend(AwDeviceList* self, AwBackendType backend);
 

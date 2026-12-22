@@ -1100,17 +1100,27 @@ class AwPropertyCode(AwIntEnum):
     FOCUS_POSITION_ABS = 0xE043
     LENS_INFORMATION_ENABLED = 0xE086
 
+
 class AwDeviceInfo:
-    """Information about a discovered camera device."""
-    def __init__(self, ffi_device: typing.Any):
+    """Information about a discovered camera device.
+
+    ``locator`` is a backend-specific identifier used to resolve this object after discovery refreshes. It may be
+    empty and is not necessarily a permanent physical-device identifier.
+    """
+    def __init__(self, ffi_device: typing.Any, owner: typing.Any = None, generation: int = 0, index: int = -1):
         self.manufacturer: str = _convert_m_str(ffi_device.manufacturer)
         self.product: str = _convert_m_str(ffi_device.product)
         self.serial: str = _convert_m_str(ffi_device.serial)
         self.ip_address: str = _convert_m_str(ffi_device.ipAddress)
+        self.locator: str = _convert_m_str(ffi_device.locator)
+        self.backend_type: int = ffi_device.backendType
         self.usb_vid: int = ffi_device.usbVID
         self.usb_pid: int = ffi_device.usbPID
         self.usb_version: str = _usb_bcd_version_as_string(ffi_device.usbVersion)
-        self._ffi_device = ffi_device
+        self._owner = weakref.ref(owner) if owner is not None else None
+        self._discovery_key = (self.backend_type, self.locator) if self.locator else None
+        self._generation = generation
+        self._index = index
 
 
 class AwNotchDirection(enum.Enum):
@@ -1702,6 +1712,42 @@ class AwControl:
         """
         return AwSonyProtocolVersion(self._ffi[0].protocolVersion)
 
+    def get_manufacturer(self) -> str:
+        """
+        Get the manufacturer string.
+
+        Returns:
+            Manufacturer reported by camera
+        """
+        return _convert_m_str(self._ffi[0].manufacturer)
+
+    def get_model(self) -> str:
+        """
+        Get the camera model string .e.g. DSC-RX100M4 or ILCE-7M5
+
+        Returns:
+            Camera model reported by camera
+        """
+        return _convert_m_str(self._ffi[0].model)
+
+    def get_device_firmware_version(self) -> str:
+        """
+        Get the device firmware version string e.g. 3.0.1
+
+        Returns:
+            Camera model reported by camera
+        """
+        return _convert_m_str(self._ffi[0].deviceVersion)
+
+    def get_serial_number(self) -> str:
+        """
+        Get the serial number over PTP.
+
+        Returns:
+            Serial number reported by camera
+        """
+        return _convert_m_str(self._ffi[0].serialNumber)
+
     def refresh_properties(self, full_refresh: bool = True) -> AwResult:
         """
         Update the local cache of camera properties by pulling latest values from the device.
@@ -2143,6 +2189,8 @@ class AwDeviceList:
         lib.Aw_InitDefaultAllocator(self._allocator)
         self._is_open: bool = False
         self._iter_index: int = 0
+        self._generation: int = 0
+        self._infos: typing.List[AwDeviceInfo] = []
         self._devices: typing.List[AwDevice] = []
         self._devlist[0].logger.logFunc = _aw_log_callback
         self._devlist[0].logger.level = _aw_log_level.value
@@ -2179,7 +2227,17 @@ class AwDeviceList:
         ok = lib.AwDeviceList_Close(self._devlist)
         if ok:
             self._is_open = False
+            self._infos.clear()
         return bool(ok)
+
+    def _read_device_list(self) -> None:
+        # Discovery can relocate the native array. Keep only Python values between calls.
+        self._generation += 1
+        self._infos.clear()
+        self._iter_index = 0
+        devices = self._devlist[0].devices
+        self._infos = [AwDeviceInfo(devices.data[i], self, self._generation, i)
+                       for i in range(devices.size)]
 
     def refresh(self) -> bool:
         """
@@ -2193,7 +2251,9 @@ class AwDeviceList:
         """
         if not self._is_open:
             return False
-        return bool(lib.AwDeviceList_RefreshList(self._devlist))
+        refreshed = bool(lib.AwDeviceList_RefreshList(self._devlist))
+        self._read_device_list()
+        return refreshed
 
     def needs_refresh(self) -> bool:
         """
@@ -2232,7 +2292,10 @@ class AwDeviceList:
         """
         if not self._is_open:
             return False
-        return bool(lib.AwDeviceList_PollUpdates(self._devlist))
+        updated = bool(lib.AwDeviceList_PollUpdates(self._devlist))
+        if updated:
+            self._read_device_list()
+        return updated
 
     def open_device(self, device_info: AwDeviceInfo) -> typing.Tuple[typing.Optional[AwDevice], AwResult]:
         """
@@ -2246,8 +2309,25 @@ class AwDeviceList:
         """
         if not self._is_open:
             return None, AwResult(AwResultCode.PARAM_ERROR)
+        if (not isinstance(device_info, AwDeviceInfo) or device_info._owner is None
+                or device_info._owner() is not self):
+            return None, AwResult(AwResultCode.PARAM_ERROR)
+
+        match_index = -1
+        if device_info._discovery_key is not None:
+            for index, current in enumerate(self._infos):
+                if current._discovery_key == device_info._discovery_key:
+                    if match_index >= 0:
+                        return None, AwResult(AwResultCode.PARAM_ERROR)
+                    match_index = index
+        elif device_info._generation == self._generation and 0 <= device_info._index < len(self):
+            match_index = device_info._index
+
+        if match_index < 0:
+            return None, AwResult(AwResultCode.PARAM_ERROR)
+
         device_out = ffi.new("AwDevice**")
-        ffi_device_info = ffi.addressof(device_info._ffi_device)
+        ffi_device_info = ffi.addressof(self._devlist[0].devices.data[match_index])
         result = lib.AwDeviceList_OpenDevice(self._devlist, ffi_device_info, device_out)
         if result.code == AwResultCode.OK:
             device = AwDevice(device_out[0], self)
@@ -2258,14 +2338,14 @@ class AwDeviceList:
     def __len__(self) -> int:
         if not self._is_open:
             return 0
-        return lib.AwDeviceList_NumDevices(self._devlist)
+        return len(self._infos)
 
     def __getitem__(self, index: int) -> AwDeviceInfo:
         if not self._is_open:
             raise IndexError("Device list is not open")
         if index < 0 or index >= len(self):
             raise IndexError("Device index out of range")
-        return AwDeviceInfo(self._devlist[0].devices.data[index])
+        return self._infos[index]
 
     def __iter__(self) -> 'AwDeviceList':
         self._iter_index = 0
