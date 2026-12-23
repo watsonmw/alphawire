@@ -14,9 +14,7 @@
 #include "aw/platform/windows/aw-backend-wia.h"
 #endif
 
-#include "imgui.h"
-
-void TextureRelease(ImTextureID* outTexture);
+#include "ui-live-view.h"
 
 struct UiPtpProperty {
     char propCode[32];
@@ -342,10 +340,14 @@ struct AppContext {
 
     void DisconnectDevice() {
         if (device != NULL) {
+            connected = false;
             MMemFree(&this->liveViewImage);
             MMemFree(&this->osdImage);
-            AwControl_FreeLiveViewFrames(&aw, &liveViewFrames);
-            AwControl_Cleanup(&aw);
+            if (aw.device) {
+                AwControl_FreeLiveViewFrames(&aw, &liveViewFrames);
+                AwControl_Cleanup(&aw);
+                aw.device = nullptr;
+            }
             AwDeviceList_CloseDevice(&deviceList, device);
 #ifdef M_MEM_DEBUG
             MMemDebugDeinit(&deviceAllocator);
@@ -360,7 +362,7 @@ struct AppContext {
     }
 
     void GraphicsCleanup() {
-        TextureRelease(&liveViewImageGLId);
-        TextureRelease(&osdImageGLId);
+        UiPtpTextureRelease(&liveViewImageGLId);
+        UiPtpTextureRelease(&osdImageGLId);
     }
 };

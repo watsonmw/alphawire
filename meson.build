@@ -132,14 +132,13 @@ ui_sources = files(
   'src/mlib/mlib.c',
   'src/mlib/utf8.c',
   'src/ui/ui-live-view.cpp',
-  'src/ui/ui-main.cpp',
-  'src/ui/ui-ptp-debug.cpp'
+  'src/ui/ui-main.cpp'
 )
 
 sdl3_dep = dependency('sdl3', required : true, static: true, fallback: ['sdl3', 'sdl3_dep'])
 
 ui_inc = include_directories('src', 'src/imgui')
-ui_deps = [sdl3_dep]
+ui_deps = [sdl3_dep, dependency('threads')]
 ui_args = ['-DSDL_MAIN_USE_CALLBACKS']
 ui_args += debug_args
 ui_link_args = []
@@ -157,13 +156,22 @@ elif host_system == 'linux'
   ui_deps += dependency('gl')
 endif
 
-executable('alphawireui',
+ui_common = static_library('alphawire_ui_common',
   ui_sources,
   include_directories : ui_inc,
   dependencies : ui_deps + [alphawire_lib_static_dep],
   c_args : ui_args,
   cpp_args : ui_args,
-  link_args: ui_link_args,
-  install : true,
-  win_subsystem : 'console'
 )
+
+foreach name, source : {'alphawireui': 'src/ui/ui-ptp-debug.cpp', 'awiremulti': 'src/ui/ui-multicam.cpp'}
+  executable(name, source,
+    link_with : ui_common,
+    include_directories : ui_inc,
+    dependencies : ui_deps + [alphawire_lib_static_dep],
+    cpp_args : ui_args,
+    link_args : ui_link_args,
+    install : true,
+    win_subsystem : 'console'
+  )
+endforeach

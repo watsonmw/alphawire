@@ -33,7 +33,7 @@ static void DrawRectCorners(ImDrawList *drawList, const ImVec2 &rectMin, const I
 }
 
 // Simple helper function to load an image into a OpenGL texture with common settings
-static bool LoadTextureFromMemory(const MMemIO* memIo, ImTextureID* inOutTexture, i32* outWidth, i32* outHeight)
+bool UiPtpLoadTextureFromMemory(const MMemIO* memIo, ImTextureID* inOutTexture, i32* outWidth, i32* outHeight)
 {
     int imageWidth = 0;
     int imageHeight = 0;
@@ -75,10 +75,8 @@ static bool LoadTextureFromMemory(const MMemIO* memIo, ImTextureID* inOutTexture
     return true;
 }
 
-void TextureRelease(ImTextureID* outTexture)
-{
-    if (*outTexture != 0)
-    {
+void UiPtpTextureRelease(ImTextureID* outTexture) {
+    if (*outTexture != 0)     {
         glDeleteTextures(1, (GLuint*)outTexture);
         *outTexture = 0;
     }
@@ -100,11 +98,11 @@ void UiPtpLiveViewShow(AppContext& c) {
     if (refresh) {
         c.liveViewLastTime = currentTime;
         if (AwControl_GetLiveViewImage(&c.aw, &c.liveViewImage, &c.liveViewFrames).code == AW_RESULT_OK) {
-            LoadTextureFromMemory(&c.liveViewImage, &c.liveViewImageGLId, &c.liveViewImageWidth, &c.liveViewImageHeight);
+            UiPtpLoadTextureFromMemory(&c.liveViewImage, &c.liveViewImageGLId, &c.liveViewImageWidth, &c.liveViewImageHeight);
         }
         if (c.osdEnabled) {
             if (AwControl_GetOSDImage(&c.aw, &c.osdImage).code == AW_RESULT_OK) {
-                LoadTextureFromMemory(&c.osdImage, &c.osdImageGLId, &c.osdImageWidth, &c.osdImageHeight);
+                UiPtpLoadTextureFromMemory(&c.osdImage, &c.osdImageGLId, &c.osdImageWidth, &c.osdImageHeight);
                 c.osdCaptured = true;
             } else {
                 c.osdCaptured = false;

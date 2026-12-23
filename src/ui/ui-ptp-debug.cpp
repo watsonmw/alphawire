@@ -4,7 +4,9 @@
 
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h"
-#include "ui-ptp-debug.h"
+
+#include "ui/ui-ptp-debug.h"
+#include "ui/ui-main.h"
 #include "ui/ui-live-view.h"
 
 #include "aw/aw-control.h"
@@ -753,7 +755,7 @@ static void ImGuiBuildPropertySlider(AppContext& c, u16 propCode, const char* la
     }
 }
 
-void CustomLogCallback(AwLog* logger, AwLogLevel level, const char* message) {
+static void CustomLogCallback(AwLog* logger, AwLogLevel level, const char* message) {
     // Add to UI log window
     AppContext* appContext = (AppContext*)logger->userData;
     if (appContext) {
@@ -852,7 +854,7 @@ static void ShowLogWindow(AppContext& c) {
     ImGui::End();
 }
 
-void ShowCameraControlsWindow(AppContext& c) {
+static void ShowCameraControlsWindow(AppContext& c) {
     ImGui::SetNextWindowPos(ImVec2(910, 660), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(990, 305), ImGuiCond_FirstUseEver);
     ImGui::Begin("Camera Controls");
@@ -1848,4 +1850,32 @@ void UiPtpShow(AppContext& c) {
 
         ShowCameraControlsWindow(c);
     }
+}
+
+struct DebugUi : UiApplication {
+    AppContext context;
+
+    void Init(MAllocator* allocator, MAllocator* frameAllocator) override {
+        context.deviceListAllocator = allocator;
+        context.autoReleasePool = frameAllocator;
+        UiInitLogging(context);
+        AwDeviceList_Open(&context.deviceList, allocator);
+        AwDeviceList_RefreshList(&context.deviceList);
+    }
+
+    void Frame(bool minimized) override {
+        if (!minimized) {
+            UiPtpShow(context);
+        }
+    }
+
+    void Shutdown() override {
+        context.GraphicsCleanup();
+        context.CleanupAll();
+    }
+};
+
+int main() {
+    DebugUi app;
+    return UiRun("AlphaWire Debug", app);
 }

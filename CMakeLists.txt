@@ -150,7 +150,7 @@ target_link_libraries(alphawire PUBLIC ${ALPHAWIRE_LIBS})
 # Alphawire UI
 ##########################################
 
-add_executable(alphawireui
+add_library(alphawire_ui_common STATIC
     src/imgui/imgui.cpp
     src/imgui/imgui_demo.cpp
     src/imgui/imgui_draw.cpp
@@ -170,13 +170,12 @@ add_executable(alphawireui
     src/ui/ui-live-view.cpp
     src/ui/ui-live-view.h
     src/ui/ui-main.cpp
-    src/ui/ui-ptp-debug.cpp
-    src/ui/ui-ptp-debug.h
+    src/ui/ui-main.h
 )
 
-target_compile_definitions(alphawireui PRIVATE M_THREADING M_USE_STDLIB AW_LOG_LEVEL=3)
-target_include_directories(alphawireui PRIVATE src src/imgui)
-target_compile_features(alphawireui PRIVATE cxx_std_17)
+target_compile_definitions(alphawire_ui_common PUBLIC M_THREADING M_USE_STDLIB AW_LOG_LEVEL=3)
+target_include_directories(alphawire_ui_common PUBLIC src src/imgui)
+target_compile_features(alphawire_ui_common PUBLIC cxx_std_17)
 
 # Function for fetching external git project
 include(FetchContent)
@@ -201,16 +200,16 @@ else()
 endif()
 
 # Configure SDL
-target_include_directories(alphawireui PUBLIC ${SDL3_INCLUDE_DIRS})
-target_compile_definitions(alphawireui PRIVATE SDL_MAIN_USE_CALLBACKS)
+target_include_directories(alphawire_ui_common PUBLIC ${SDL3_INCLUDE_DIRS})
+target_compile_definitions(alphawire_ui_common PUBLIC SDL_MAIN_USE_CALLBACKS)
 list(APPEND ALPHAWIREUI_LIBS SDL3::SDL3)
 
 # Link alphawire lib to ui
 list(APPEND ALPHAWIREUI_LIBS alphawire)
-target_compile_definitions(alphawireui PRIVATE ALPHAWIRE_IMPORTING_SHARED_LIB)
+target_compile_definitions(alphawire_ui_common PUBLIC ALPHAWIRE_IMPORTING_SHARED_LIB)
 
 if(APPLE)
-    target_compile_definitions(alphawireui PRIVATE M_PTHREADS)
+    target_compile_definitions(alphawire_ui_common PUBLIC M_PTHREADS)
     find_package(OpenGL REQUIRED)
     find_library(COCOA_LIBRARY Cocoa REQUIRED)
     find_library(IOKIT_LIBRARY IOKit REQUIRED)
@@ -220,32 +219,41 @@ endif()
 # MinGW and Visual Studio compiles on Windows
 if(WIN32)
     # Set Windows version to compile to (this just matches alphawire library - but probably doesnt need to)
-    target_compile_definitions(alphawireui PRIVATE WINVER=0x0A00 _WIN32_WINNT=0x0600)
-    target_compile_definitions(alphawireui PRIVATE AW_ENABLE_LIBUSBK AW_ENABLE_WIA AW_ENABLE_IP)
+    target_compile_definitions(alphawire_ui_common PUBLIC WINVER=0x0A00 _WIN32_WINNT=0x0600)
+    target_compile_definitions(alphawire_ui_common PUBLIC AW_ENABLE_LIBUSBK AW_ENABLE_WIA AW_ENABLE_IP)
 
     # MinGW specific
     if (MINGW)
-        target_compile_options(alphawireui PRIVATE -ggdb -Wall -mconsole)
+        target_compile_options(alphawire_ui_common PUBLIC -ggdb -Wall -mconsole)
         list(APPEND ALPHAWIREUI_LIBS mingw32 -static-libgcc -static-libstdc++)
     else()
-        target_link_options(alphawireui PRIVATE /SUBSYSTEM:CONSOLE)
+        target_link_options(alphawire_ui_common PUBLIC /SUBSYSTEM:CONSOLE)
     endif()
 
     # ImGUI
     list(APPEND ALPHAWIREUI_LIBS opengl32)
-
-    # Copy SDL binary to runtime directory
-    add_custom_command(
-        TARGET alphawireui POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:SDL3::SDL3>" "$<TARGET_FILE_DIR:alphawireui>"
-        VERBATIM
-    )
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(alphawireui PRIVATE M_PTHREADS)
+    target_compile_definitions(alphawire_ui_common PUBLIC M_PTHREADS)
     find_package(OpenGL REQUIRED)
     list(APPEND ALPHAWIREUI_LIBS OpenGL::GL)
 endif()
 
-target_link_libraries(alphawireui PRIVATE ${ALPHAWIREUI_LIBS})
+target_link_libraries(alphawire_ui_common PUBLIC ${ALPHAWIREUI_LIBS})
+
+add_executable(alphawireui src/ui/ui-ptp-debug.cpp src/ui/ui-ptp-debug.h)
+add_executable(awiremulti src/ui/ui-multicam.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(awiremulti PRIVATE Threads::Threads)
+foreach(ui_target alphawireui awiremulti)
+    target_link_libraries(${ui_target} PRIVATE alphawire_ui_common)
+    if(WIN32)
+        # Copy SDL binary to runtime directory
+        add_custom_command(
+            TARGET ${ui_target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:SDL3::SDL3>" "$<TARGET_FILE_DIR:${ui_target}>"
+            VERBATIM
+        )
+    endif()
+endforeach()

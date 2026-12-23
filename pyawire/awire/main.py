@@ -1665,7 +1665,10 @@ class AwControl:
         self._allocator = allocator
         self._live_view_mem = None
         self._device: typing.Optional['AwDevice'] = device
-        lib.AwControl_Init(self._ffi, ffi_device, allocator)
+        result = lib.AwControl_Init(self._ffi, ffi_device, allocator)
+        if result.code != AwResultCode.OK:
+            self._ffi = None
+            raise RuntimeError(f"Failed to initialize camera control (code {result.code}). ")
         self._ffi[0].logger.logFunc = _aw_log_callback
         self._ffi[0].logger.level = _aw_log_level.value
         _aw_log_instances.append(weakref.ref(self))
@@ -1697,7 +1700,9 @@ class AwControl:
         """
         if self._ffi is not None:
             log_info("Cleaning up camera control")
-            lib.AwControl_Cleanup(self._ffi)
+            result = lib.AwControl_Cleanup(self._ffi)
+            if result.code != AwResultCode.OK:
+                raise RuntimeError("Close the camera control on the thread that opened it.")
             self._ffi = None
         if self._live_view_mem is not None:
             lib.Aw_MemIOFree(self._live_view_mem)
@@ -2143,10 +2148,16 @@ class AwDevice:
 
     def open_control(self) -> AwControl:
         """
-        Open the control interface for this device.
+        Open the control interface for this device. Use and close it on this
+        thread. With Windows WIA, a separate control thread requires both
+        the device and control threads to use the COM multithreaded apartment.
 
         Returns:
             An AwControl object.
+
+        Raises:
+            RuntimeError: Control initialization failed, including incompatible
+                WIA apartments.
         """
         if self._control is None:
             self._control = AwControl(self._ffi_device, self._allocator, self)

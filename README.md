@@ -34,6 +34,20 @@ Build Systems:
 > trademarks of Sony Corporation.
 
 
+## UI Examples
+
+### Single Camera UI (alpawireui)
+
+- Live view
+- Camera controls
+- PTP properties and controls inspection 
+
+### Multi Camera UI (awiremulti)
+
+- Connect to multiple cameras at the same time
+- Shutter press and download images from all cameras
+- Auto connects / disconnects to cameras as they are added or removed
+
 ## Library Features
 
 ### Core Capabilities

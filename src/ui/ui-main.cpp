@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "mlib/mlib.h"
 #include "mlib/marena.h"
 
@@ -21,35 +22,46 @@
 #include <SDL3/SDL_opengl.h>
 #endif
 
-#include "ui-ptp-debug.h"
+#include "ui-main.h"
 
+
+void UiCleanup(MAllocator& allocator, MArena& autoReleasePool) {
+    SDL_Quit();
+    MArenaFreeGrowable(&autoReleasePool);
+#ifdef M_MEM_DEBUG
+    MMemDebugDeinit(&allocator);
+#endif
+};
+
+int StartupFailed(UiApplication& app, MAllocator& allocator, MArena& autoReleasePool) {
+    app.Shutdown();
+    UiCleanup(allocator, autoReleasePool);
+    return -1;
+};
 
 // Main code
-int main(int argc, char** argv) {
+int UiRun(const char* title, UiApplication& app) {
     MAllocator allocator{};
     MAllocatorMakeClibHeap(&allocator);
 #ifdef M_MEM_DEBUG
     MMemDebugInit(&allocator);
 #endif
 
+    MArena autoReleasePool;
+    MArenaInitGrowable(&autoReleasePool, &allocator, 1024 * 1024, 16);
+
+#ifdef AW_ENABLE_WIA
+    // Open WIA first so its backend selects the multithreaded COM apartment
+    // before SDL's Windows video driver initializes COM on this thread.
+    app.Init(&allocator, &autoReleasePool.alloc);
+#endif
+
     // Setup SDL
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD))
     {
         printf("Error: SDL_Init(): %s\n", SDL_GetError());
-        return -1;
+        return StartupFailed(app, allocator, autoReleasePool);
     }
-
-    // Create an auto release pool / arena that will be free'd every frame
-    MArena autoReleasePool;
-    MArenaInitGrowable(&autoReleasePool, &allocator, 1024 * 1024, 16);
-    AppContext c;
-    c.deviceListAllocator = &allocator;
-    c.autoReleasePool = &autoReleasePool.alloc;
-    UiInitLogging(c);
-
-    // c.awDeviceList.backendConfig.disallowSpawnEventThread = TRUE;
-    AwDeviceList_Open(&c.deviceList, &allocator);
-    AwDeviceList_RefreshList(&c.deviceList);
 
     // Decide GL+GLSL versions
 #if defined(IMGUI_IMPL_OPENGL_ES2)
@@ -87,18 +99,19 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
     Uint32 window_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN;
-    SDL_Window* window = SDL_CreateWindow("AlphaWire Debug", 1900, 1300, window_flags);
+    SDL_Window* window = SDL_CreateWindow(title, 1900, 1300, window_flags);
     if (window == nullptr)
     {
         printf("Error: SDL_CreateWindow(): %s\n", SDL_GetError());
-        return -1;
+        return StartupFailed(app, allocator, autoReleasePool);
     }
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     SDL_GLContext gl_context = SDL_GL_CreateContext(window);
     if (gl_context == nullptr)
     {
         printf("Error: SDL_GL_CreateContext(): %s\n", SDL_GetError());
-        return -1;
+        SDL_DestroyWindow(window);
+        return StartupFailed(app, allocator, autoReleasePool);
     }
 
     SDL_GL_MakeCurrent(window, gl_context);
@@ -137,8 +150,9 @@ int main(int argc, char** argv) {
     //ImFont* font = io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\ArialUni.ttf", 18.0f, nullptr, io.Fonts->GetGlyphRangesJapanese());
     //IM_ASSERT(font != nullptr);
 
-    // Our state
-    bool showDemoWindow = false;
+#ifndef AW_ENABLE_WIA
+    app.Init(&allocator, &autoReleasePool.alloc);
+#endif
     ImVec4 clearColor = ImVec4(0.45f, 0.55f, 0.60f, 1.00f);
 
     // Main loop
@@ -161,6 +175,8 @@ int main(int argc, char** argv) {
         }
         if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)
         {
+            app.Frame(true);
+            MArenaReset(&autoReleasePool);
             SDL_Delay(10);
             continue;
         }
@@ -170,12 +186,7 @@ int main(int argc, char** argv) {
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
-        if (showDemoWindow) {
-            // Show the big demo window (Most of the sample code is in ImGui::ShowDemoWindow()! You can browse its code to learn more about Dear ImGui!).
-            ImGui::ShowDemoWindow(&showDemoWindow);
-        }
-
-        UiPtpShow(c);
+        app.Frame(false);
 
         // Rendering
         ImGui::Render();
@@ -188,7 +199,7 @@ int main(int argc, char** argv) {
         MArenaReset(&autoReleasePool);
     }
 
-    c.GraphicsCleanup();
+    app.Shutdown();
 
     // Cleanup
     ImGui_ImplOpenGL3_Shutdown();
@@ -197,15 +208,8 @@ int main(int argc, char** argv) {
 
     SDL_GL_DestroyContext(gl_context);
     SDL_DestroyWindow(window);
-    SDL_Quit();
 
-    c.CleanupAll();
-
-    MArenaFreeGrowable(&autoReleasePool);
-
-#ifdef M_MEM_DEBUG
-    MMemDebugDeinit(&allocator);
-#endif
+    UiCleanup(allocator, autoReleasePool);
 
     return 0;
 }

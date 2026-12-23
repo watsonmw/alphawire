@@ -4,17 +4,19 @@ Building with either CMake or Meson is supported.
 The library is not single header, but should be easy to add to your own build system as well, just see the meson build
 file as an example.
 
-SDL3 is needed for the debug UI.  Meson will automatically build it or download binaries when building the UI.
+UIs are in C++ with DearImGui frontend, SDL3 is used.  DearImGui is included, SDL3 is built or downloaded when building
+the UI.
 
 
 Packages:
 
-    libalphawire - static or shared object library (for use in your program)
-    alphawireui  - IMGUI + SDL3 UI for controlling single camera (uses libalphawire)
-    awire        - Python bindings for alphawire (directly builds alphawire sources into the python bindings
+    libalphawire - static or shared object library (for use in your program / or just include source files and build yourself)
+    alphawireui  - Single camera UI - Live view / camera controls / PTP inspection 
+    awiremulti   - Muli-camera UI - Tiled live view and shared controls for multiple cameras
+    awire        - Python bindings for alphawire (directly builds alphawire sources into the python bindings)
 
 
-libalphawire and alphawireui are built using meson / cmake.
+CMake and Meson build libalphawire and the UI examples.
 
 awire is built using the Python build module, see [README.md](pyawire/README.md).
 
