@@ -515,7 +515,7 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
     MSockAddress socketAddr = {};
     if (MSockConnectHost(dev.dataSock, MStrViewFromStr(deviceInfo->ipAddress), PTPIP_PORT, &socketAddr)
             != MSOCK_OK) {
-        AW_ERROR_F("Unable to connect to %.*s:%d - Please set \"Network > SSH > SSH Setting\" to \"On\"",
+        AW_ERROR_F("Unable to connect to %.*s:%d - Please set \"Network > SSH > SSH Setting\" to \"Off\"",
             deviceInfo->ipAddress.size, deviceInfo->ipAddress.str, PTPIP_PORT);
         error.code = AW_RESULT_PTPIP_NO_CONNECT_UNENCRYPTED;
         goto exitWithError;
