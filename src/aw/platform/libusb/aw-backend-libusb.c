@@ -656,6 +656,12 @@ AwResult AwLibusbDeviceList_OpenBackend(AwBackend* backend, u32 timeoutMilliseco
     self->timeoutMilliseconds = (int)timeoutMilliseconds;
     self->backend = backend;
 
+    AwResult result = AwLibusbDeviceList_Open(self);
+    if (result.code != AW_RESULT_OK) {
+        MFree(backend->allocator, self, sizeof(AwLibusbDeviceList));
+        return result;
+    }
+
     backend->self = self;
     backend->close = AwLibusbDeviceList_Close_;
     backend->refreshList = AwLibusbDeviceList_RefreshList_;
@@ -664,5 +670,5 @@ AwResult AwLibusbDeviceList_OpenBackend(AwBackend* backend, u32 timeoutMilliseco
     backend->openDevice = AwLibusbDeviceList_OpenDevice_;
     backend->closeDevice = AwLibusbDeviceList_CloseDevice_;
 
-    return AwLibusbDeviceList_Open(self);
+    return result;
 }
