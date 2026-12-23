@@ -4260,7 +4260,7 @@ static i32 ReadPropertyValue(MAllocator* allocator, MMemIO* memIo, u16 dataType,
     return r;
 }
 
-static void PrintPropertyValue(u16 dataType, AwPtpPropValue* value) {
+static void AwPrintPropertyValue(u16 dataType, AwPtpPropValue* value) {
     switch (dataType) {
         case PTP_DT_INT8:
             MLogf(" %d (%02x)", value->i8, value->i8);
@@ -4329,10 +4329,10 @@ static void PrintProperties(AwControl* self) {
             p->propCode, p->getSet, p->isEnabled, p->dataType, p->formFlag);
 
         MLog("Default Value:");
-        PrintPropertyValue(p->dataType, &p->defaultValue);
+        AwPrintPropertyValue(p->dataType, &p->defaultValue);
 
         MLog("Value:");
-        PrintPropertyValue(p->dataType, &p->value);
+        AwPrintPropertyValue(p->dataType, &p->value);
 
         switch (p->formFlag) {
             case PTP_FORM_FLAG_ENUM: {
@@ -4340,25 +4340,25 @@ static void PrintProperties(AwControl* self) {
                     if (numSetValues > 0) {
                         MLog("Set Values:");
                         for (size_t j = 0; j < numSetValues; j++) {
-                            PrintPropertyValue(p->dataType, p->form.enums.set.data + j);
+                            AwPrintPropertyValue(p->dataType, p->form.enums.set.data + j);
                         }
                     }
                     size_t numGetSetValues = MArraySize(p->form.enums.getSet);
                     if (numGetSetValues > 0) {
                         MLog("Get/Set Values:");
                         for (size_t j = 0; j < numGetSetValues; j++) {
-                            PrintPropertyValue(p->dataType, p->form.enums.getSet.data + j);
+                            AwPrintPropertyValue(p->dataType, p->form.enums.getSet.data + j);
                         }
                     }
                 }
                 break;
             case PTP_FORM_FLAG_RANGE:
                 MLog("Range Min:");
-                PrintPropertyValue(p->dataType, &p->form.range.min);
+                AwPrintPropertyValue(p->dataType, &p->form.range.min);
                 MLog("Range Max:");
-                PrintPropertyValue(p->dataType, &p->form.range.max);
+                AwPrintPropertyValue(p->dataType, &p->form.range.max);
                 MLog("Range Step Size:");
-                PrintPropertyValue(p->dataType, &p->form.range.step);
+                AwPrintPropertyValue(p->dataType, &p->form.range.step);
                 break;
         }
     }

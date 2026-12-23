@@ -1,4 +1,5 @@
 #include <string>
+#include <utility>
 #include <time.h>
 #include <SDL3/SDL_time.h>
 
@@ -46,7 +47,7 @@ bool ImGuiIntInput1(const char* label, T* value, const char* format, bool isSign
                 }
             } else {
                 unsigned long long parsed_value = std::stoull(input, nullptr, base);
-                if (parsed_value >= min && parsed_value <= max) {
+                if (std::cmp_greater_equal(parsed_value, min) && std::cmp_less_equal(parsed_value, max)) {
                     *value = static_cast<T>(parsed_value);
                     return true;
                 }
@@ -869,7 +870,7 @@ static void ShowCameraControlsWindow(AppContext& c) {
         AwControl_SetControlToggle(&c.aw, DPC_SHUTTER, false);
         u64 now = MTimerMilliseconds();
         if (now > c.shutterReleaseTimeMillisStart) {
-            AW_LOG_INFO_F(&c.aw.logger, "Shutter button released - held for %lld ms",
+            AW_LOG_INFO_F(&c.aw.logger, "Shutter button released - held for %llu ms",
                 now - c.shutterReleaseTimeMillisStart);
         }
         c.shutterReleaseTimeMillisStart = 0;
@@ -1717,7 +1718,7 @@ static void ShowDeviceListWindow(AppContext& c) {
 
     if (AwDeviceList_IsRefreshingList(&c.deviceList)) {
         if (AwDeviceList_PollUpdates(&c.deviceList)) {
-            c.selectedDeviceIndex = -1;
+            c.selectedDeviceIndex = SIZE_MAX;
         }
     }
     if (AwDeviceList_NeedsRefresh(&c.deviceList)) {

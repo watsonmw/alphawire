@@ -153,7 +153,8 @@ private:
             std::string path = folder + "/" + filename;
             // Exclusive creation also protects against duplicate camera names.
 #ifdef _WIN32
-            FILE* out = _wfopen(std::filesystem::u8path(path).c_str(), L"wbx");
+            const std::filesystem::path nativePath(std::u8string(path.begin(), path.end()));
+            FILE* out = _wfopen(nativePath.c_str(), L"wbx");
 #else
             FILE* out = std::fopen(path.c_str(), "wbx");
 #endif

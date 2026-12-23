@@ -187,7 +187,7 @@ struct AppContext {
     AwDeviceList deviceList{};
     AwDevice* device = NULL;
     AwControl aw{};
-    int selectedDeviceIndex = -1;
+    size_t selectedDeviceIndex = SIZE_MAX;
     int selectedProtoVersion = 1;
 
     // Device state
@@ -256,7 +256,7 @@ struct AppContext {
     double eventRefreshTime = 0.;
 
     bool shutterReleasePressed = false;
-    i64 shutterReleaseTimeMillisStart = 0;
+    u64 shutterReleaseTimeMillisStart = 0;
     bool shutterHalfPress = false;
     bool autoFocusButton = false;
 
@@ -264,12 +264,12 @@ struct AppContext {
     LogWindow logWindow;
 
     void RefreshDevices() {
-        selectedDeviceIndex = -1;
+        selectedDeviceIndex = SIZE_MAX;
         AwDeviceList_RefreshList(&deviceList);
     }
 
     void Connect() {
-        if (selectedDeviceIndex != -1 && MArraySize(deviceList.devices) > selectedDeviceIndex) {
+        if (selectedDeviceIndex < MArraySize(deviceList.devices)) {
             AwDeviceInfo* deviceInfo = deviceList.devices.data + selectedDeviceIndex;
             DisconnectDevice();
             AwResult r = AwDeviceList_OpenDevice(&deviceList, deviceInfo, &device);
