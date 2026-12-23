@@ -6,6 +6,10 @@
 #include "aw/aw-control.h"
 #include "aw/aw-util.h"
 
+#ifdef AW_ENABLE_WIA
+#include "platform/windows/aw-backend-wia.h"
+#endif
+
 typedef struct {
     u8 value;
     char* str;
@@ -5186,6 +5190,7 @@ AwResult AwControl_GetCapturedImage(AwControl* self, MMemIO* fileOut, AwPtpCaptu
     if (objectInfo.objectCompressedSize == 0 || MStrIsEmpty(objectInfo.filename)) {
         AW_DEBUG_F("No image to download (size: %d filename: '%.*s')", objectInfo.objectCompressedSize,
             objectInfo.filename.size, objectInfo.filename.str);
+        Aw_FreeObjectInfo(self->allocator, &objectInfo);
         ciiOut->size = 0;
         MStrZero(&ciiOut->filename);
         return r;
@@ -5405,6 +5410,14 @@ AwResult AwControl_Init(AwControl* self, AwDevice* device, MAllocator* allocator
         return RESULT_CODE(AW_RESULT_PARAM_ERROR);
     }
 
+#ifdef AW_ENABLE_WIA
+    if (device->backendType == AW_BACKEND_WIA) {
+        AwResult result = AwWiaDevice_InitControl(device->device);
+        if (result.code != AW_RESULT_OK) {
+            return result;
+        }
+    }
+#endif
     self->device = device;
     self->device->transport.allocator = allocator;
     self->logger = device->logger;
@@ -5578,6 +5591,12 @@ AwResult AwControl_Connect(AwControl* self, AwSonyProtocolVersion version) {
 
 AwResult AwControl_Cleanup(AwControl* self) {
     AW_TRACE("AwControl_Cleanup");
+#ifdef AW_ENABLE_WIA
+    AwWiaDevice* wia = self->device->backendType == AW_BACKEND_WIA ? self->device->device : NULL;
+    if (wia && !AwWiaDevice_IsControlThread(wia)) {
+        return RESULT_CODE(AW_RESULT_TRANSPORT_ERROR);
+    }
+#endif
 
     ////////////////////////////////////////////
     // Close session (if not done by transport layer implicitly)
@@ -5631,6 +5650,11 @@ AwResult AwControl_Cleanup(AwControl* self) {
     MStrFree(self->allocator, self->serialNumber);
     MStrFree(self->allocator, self->vendorExtension);
 
+#ifdef AW_ENABLE_WIA
+    if (wia) {
+        AwWiaDevice_CleanupControl(wia);
+    }
+#endif
     return RESULT_OK();
 }
 

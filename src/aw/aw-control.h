@@ -73,6 +73,10 @@ typedef struct {
  * Initialize AwControl struct with the specified device.
  * Follow up with a AwControl_Connect() to start communicating over the device's transport.
  *
+ * For the WIA backend, initialize, use and clean up each control on one thread. A separate
+ * control thread is supported only if both threads belong to the COM MTA.
+ * Keep the device and device list open until control cleanup completes.
+ *
  * List available devices and connect to the first one:
  *
  * @code{.c}

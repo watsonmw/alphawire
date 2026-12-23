@@ -6,6 +6,8 @@
 
 #include "win-utils.h"
 
+#include "aw/platform/usb-const.h"
+
 // MinGW headers are missing this id - we need it to lookup usb vendor and product id
 #ifndef WIA_DIP_PNP_ID
 #define WIA_DIP_PNP_ID 0x00000011
@@ -226,8 +228,7 @@ AwResult AwWiaDeviceList_Open(AwWiaDeviceList* self) {
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
         if (hr == RPC_E_CHANGED_MODE) {
-            // Already initialized with a different mode.
-            // We proceed and hope for the best, but we MUST NOT call CoUninitialize later.
+            // The caller owns this thread's existing apartment.
             self->comInitialized = FALSE;
         } else {
             AW_ERROR_F("Failed to initialize COM: %08x", hr);
@@ -238,6 +239,8 @@ AwResult AwWiaDeviceList_Open(AwWiaDeviceList* self) {
         self->comInitialized = TRUE;
     }
 
+    self->ownerThread = GetCurrentThreadId();
+
     // Create WIA Device Manager instance
     hr = CoCreateInstance(&CLSID_WiaDevMgr, NULL, CLSCTX_LOCAL_SERVER,&IID_IWiaDevMgr,
         (void**)&self->deviceMgr);
@@ -247,6 +250,10 @@ AwResult AwWiaDeviceList_Open(AwWiaDeviceList* self) {
         return (AwResult){.code = AW_RESULT_OK};
     } else {
         AW_ERROR_F("Failed to create WIA Device Manager: %08x", hr);
+        if (self->comInitialized) {
+            CoUninitialize();
+            self->comInitialized = FALSE;
+        }
         return (AwResult){.code = AW_RESULT_TRANSPORT_ERROR};
     }
 }
@@ -340,7 +347,6 @@ AwResult AwWiaDeviceList_RefreshList(AwWiaDeviceList* self, AwDeviceInfoArray* d
 
 #define PROP_NUM 4
     PROPSPEC propSpec[PROP_NUM];
-    PROPVARIANT propVar[PROP_NUM];
     propSpec[0].ulKind = PRSPEC_PROPID;
     propSpec[0].propid = WIA_DIP_DEV_ID;
     propSpec[1].ulKind = PRSPEC_PROPID;
@@ -359,39 +365,55 @@ AwResult AwWiaDeviceList_RefreshList(AwWiaDeviceList* self, AwDeviceInfoArray* d
             break;
         }
 
-        // Get device ID
+        PROPVARIANT propVar[PROP_NUM] = {0};
         hr = pWiaPropertyStorage->lpVtbl->ReadMultiple(pWiaPropertyStorage, PROP_NUM, propSpec, propVar);
-        if (FAILED(hr)) {
+        if (FAILED(hr) || propVar[0].vt != VT_BSTR || !propVar[0].bstrVal) {
+            goto next;
+        }
+
+        u16 vid = 0, pid = 0;
+        if (propVar[3].vt == VT_BSTR) {
+            MStr pnpId = WinUtils_BSTRToUTF8(self->allocator, propVar[3].bstrVal);
+            if (pnpId.str) {
+                for (u32 j = 0; j < pnpId.size; ++j) {
+                    pnpId.str[j] = MCharToLowerAscii(pnpId.str[j]);
+                }
+                // Parse \\?\usb#vid_054c&pid_0e0c#d085e0154e26#{6bdd1fc6-810f-11d0-bec7-08002be2092f}
+                sscanf_s(pnpId.str, "\\\\?\\usb#vid_%04hx&pid_%04hx", &vid, &pid);
+                MStrFree(self->allocator, pnpId);
+            }
+        }
+
+        // WIA also enumerates unrelated imaging devices such as scanners.
+        MStr manufacturer = {0};
+        if (propVar[1].vt == VT_BSTR) {
+            manufacturer = WinUtils_BSTRToUTF8(self->allocator, propVar[1].bstrVal);
+        }
+        if (vid != USB_SONY_VID && MStrViewFindIgnoreCaseC(MStrViewFromStr(manufacturer), "sony") < 0) {
+            MStrFree(self->allocator, manufacturer);
             goto next;
         }
 
         AwWiaDeviceInfo* wiaDeviceInfo = MArrayAddPtrZ(self->allocator, self->deviceList);
         AwDeviceInfo* deviceInfo = MArrayAddPtrZ(self->allocator, *deviceList);
         wiaDeviceInfo->deviceId = SysAllocString(propVar[0].bstrVal);
-        deviceInfo->manufacturer = WinUtils_BSTRToUTF8(self->allocator, propVar[1].bstrVal);
-        deviceInfo->product = WinUtils_BSTRToUTF8(self->allocator, propVar[2].bstrVal);
-        deviceInfo->locator = WinUtils_BSTRToUTF8(self->allocator, propVar[0].bstrVal);
-
-        if (propVar[3].vt == VT_BSTR) {
-            MStr pnpId = WinUtils_BSTRToUTF8(self->allocator, propVar[3].bstrVal);
-            if (pnpId.str) {
-                // Parse \\?\usb#vid_054c&pid_0e0c#d085e0154e26#{6bdd1fc6-810f-11d0-bec7-08002be2092f}
-                sscanf_s(pnpId.str, "\\\\?\\usb#vid_%04hx&pid_%04hx", &deviceInfo->usbVID, &deviceInfo->usbPID);
-                MStrFree(self->allocator, pnpId);
-            }
+        deviceInfo->manufacturer = manufacturer;
+        if (propVar[2].vt == VT_BSTR) {
+            deviceInfo->product = WinUtils_BSTRToUTF8(self->allocator, propVar[2].bstrVal);
         }
-
+        deviceInfo->locator = WinUtils_BSTRToUTF8(self->allocator, propVar[0].bstrVal);
+        deviceInfo->usbVID = vid;
+        deviceInfo->usbPID = pid;
         deviceInfo->backendType = AW_BACKEND_WIA;
         deviceInfo->backendId = (u32)(self->deviceList.size - 1);
         AW_INFO_F("Found device: %.*s (%.*s)", deviceInfo->product.size, deviceInfo->product.str,
             deviceInfo->manufacturer.size, deviceInfo->manufacturer.str);
 
+next:
         for (int j = 0; j < PROP_NUM; j++) {
             PropVariantClear(propVar + j);
         }
 #undef PROP_NUM
-
-next:
         if (pWiaPropertyStorage) {
             pWiaPropertyStorage->lpVtbl->Release(pWiaPropertyStorage);
             pWiaPropertyStorage = NULL;
@@ -445,6 +467,41 @@ static void AwWiaDevice_FreeBuffers(AwDevice* self, AwBufferType type, void* dat
     }
 }
 
+AwResult AwWiaDevice_InitControl(AwWiaDevice* device) {
+    if (device->controlThread) {
+        return (AwResult){.code=AW_RESULT_PARAM_ERROR};
+    }
+
+    // The device list already owns COM on its thread, including when the
+    // caller supplied an STA. Only an MTA device can be shared with a worker.
+    DWORD thread = GetCurrentThreadId();
+    if (thread != device->ownerThread) {
+        if (!device->ownerIsMta) {
+            AW_LOG_ERROR(&device->logger, "WIA device opened in an STA must stay on its opening thread");
+            return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
+        }
+        HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        if (FAILED(hr)) {
+            AW_LOG_ERROR_F(&device->logger, "Cannot initialize WIA control thread as MTA: %08x", hr);
+            return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
+        }
+    }
+    device->controlThread = thread;
+    return (AwResult){.code=AW_RESULT_OK};
+}
+
+b32 AwWiaDevice_IsControlThread(AwWiaDevice* device) {
+    return GetCurrentThreadId() == device->controlThread;
+}
+
+void AwWiaDevice_CleanupControl(AwWiaDevice* device) {
+    // Both S_OK and S_FALSE from the worker's CoInitializeEx need balancing.
+    if (device->controlThread != device->ownerThread) {
+        CoUninitialize();
+    }
+    device->controlThread = 0;
+}
+
 static AwResult AwWiaDevice_SendAndRecv(AwDevice* self, AwPtpRequestHeader* request, u8* dataIn, size_t dataInSize,
                                          AwPtpResponseHeader* response, u8* dataOut, size_t dataOutSize,
                                          size_t* actualDataOutSize) {
@@ -466,16 +523,18 @@ static AwResult AwWiaDevice_SendAndRecv(AwDevice* self, AwPtpRequestHeader* requ
     }
     requestData->NextPhase = request->NextPhase;
 
-    AwWiaDevice* wia = ((AwDevice*)self)->device;
+    AwWiaDevice* wia = self->device;
+    if (!AwWiaDevice_IsControlThread(wia)) {
+        return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
+    }
     DWORD dwActualDataOutSize = 0;
     WiaPtpResponse* responseData = (WiaPtpResponse*)(dataOut - sizeof(WiaPtpResponse));
     DWORD requestSize = (DWORD)(dataInSize + sizeof(WiaPtpRequest));
     DWORD responseSize = (DWORD)(dataOutSize + sizeof(WiaPtpResponse));
 
     HRESULT hr = wia->device->lpVtbl->Escape(wia->device, ESCAPE_PTP_VENDOR_COMMAND,
-                                             (u8*)requestData, requestSize,
-                                             (u8*)responseData, responseSize,
-                                             &dwActualDataOutSize);
+                                             (BYTE*)requestData, requestSize,
+                                             (BYTE*)responseData, responseSize, &dwActualDataOutSize);
 
     if (SUCCEEDED(hr)) {
         if (dwActualDataOutSize < sizeof(WiaPtpResponse) || dwActualDataOutSize > responseSize) {
@@ -495,7 +554,7 @@ static AwResult AwWiaDevice_SendAndRecv(AwDevice* self, AwPtpRequestHeader* requ
             return (AwResult){.code=AW_RESULT_PTP_FAILURE,.ptp=responseData->ResponseCode};
         }
     } else {
-        WinUtils_LogLastError(&wia->logger, "Error sending WIA request");
+        AW_LOG_ERROR_F(&wia->logger, "Error sending WIA request: %08x", hr);
         return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
     }
 }
@@ -505,7 +564,7 @@ AwResult AwWiaDeviceList_OpenDevice(AwWiaDeviceList* self, AwDeviceInfo* deviceI
     IWiaItem* pWiaItemRoot = NULL;
     IWiaItemExtras* pWiaItemExtras = NULL;
 
-    if (deviceInfo->backendId >= self->deviceList.size) {
+    if (GetCurrentThreadId() != self->ownerThread || deviceInfo->backendId >= self->deviceList.size) {
         return (AwResult){.code = AW_RESULT_PARAM_ERROR};
     }
     AwWiaDeviceInfo* wiaDeviceInfo = &self->deviceList.data[deviceInfo->backendId];
@@ -535,6 +594,8 @@ AwResult AwWiaDeviceList_OpenDevice(AwWiaDeviceList* self, AwDeviceInfo* deviceI
         goto cleanup;
     }
     wiaDevice->device = pWiaItemExtras;
+    wiaDevice->ownerThread = self->ownerThread;
+    wiaDevice->ownerIsMta = self->comInitialized;
     wiaDevice->disconnected = FALSE;
     wiaDevice->logger = self->logger;
     AcquireSRWLockExclusive(&self->openDevicesLock);
@@ -557,7 +618,8 @@ AwResult AwWiaDeviceList_OpenDevice(AwWiaDeviceList* self, AwDeviceInfo* deviceI
     (*deviceOut)->disconnected = FALSE;
     (*deviceOut)->logger = self->logger;
 
-    pWiaItemExtras = NULL; // Prevent release in cleanup, ownership is now with AwWiaDevice
+    // Ownership has passed to AwWiaDevice.
+    pWiaItemExtras = NULL;
 
 cleanup:
     if (pWiaItemRoot) {
@@ -583,6 +645,9 @@ AwResult AwWiaDeviceList_CloseDevice(AwWiaDeviceList* self, AwDevice* device) {
 }
 
 AwResult AwWiaDeviceList_Reset(AwWiaDeviceList* self, AwWiaDevice* device) {
+    if (device->controlThread ? !AwWiaDevice_IsControlThread(device) : GetCurrentThreadId() != device->ownerThread) {
+        return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
+    }
     DWORD dwActualDataOutSize = 0;
 
     u8* memIn = CoTaskMemAlloc(1000);
@@ -592,8 +657,7 @@ AwResult AwWiaDeviceList_Reset(AwWiaDeviceList* self, AwWiaDevice* device) {
     memset(memOut, 0, 1000);
 
     HRESULT hr = device->device->lpVtbl->Escape(device->device, ESCAPE_PTP_CLEAR_STALLS,
-                                                memIn, 1000, memOut, 1000,
-                                                &dwActualDataOutSize);
+                                                memIn, 1000, memOut, 1000, &dwActualDataOutSize);
 
     if (memIn) {
         CoTaskMemFree(memIn);
@@ -653,7 +717,12 @@ AwResult AwWiaDeviceList_OpenBackend(AwBackend* backend) {
     backend->closeDevice = AwWiaDeviceList_CloseDevice_;
     deviceList->logger = backend->logger;
     deviceList->allocator = backend->allocator;
-    return AwWiaDeviceList_Open(deviceList);
+    AwResult result = AwWiaDeviceList_Open(deviceList);
+    if (result.code != AW_RESULT_OK) {
+        MFree(backend->allocator, deviceList, sizeof(AwWiaDeviceList));
+        backend->self = NULL;
+    }
+    return result;
 }
 
 // Function to check if process has admin rights

@@ -22,6 +22,9 @@ typedef struct {
     void* deviceId;
     b32 disconnected;
     AwLog logger;
+    DWORD ownerThread;
+    b32 ownerIsMta;
+    DWORD controlThread;
 } AwWiaDevice;
 
 typedef struct {
@@ -33,9 +36,15 @@ typedef struct {
     SRWLOCK openDevicesLock;
     b32 closing;
     MAllocator* allocator;
+    DWORD ownerThread;
     b32 comInitialized;
     AwLog logger;
 } AwWiaDeviceList;
+
+// Internal control lifecycle. A worker may share the device only within the MTA.
+AwResult AwWiaDevice_InitControl(AwWiaDevice* device);
+b32 AwWiaDevice_IsControlThread(AwWiaDevice* device);
+void AwWiaDevice_CleanupControl(AwWiaDevice* device);
 
 AwResult AW_EXPORT AwWiaDeviceList_OpenBackend(AwBackend* backend);
 
