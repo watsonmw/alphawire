@@ -83,18 +83,18 @@ typedef struct {
  *    #include "aw/aw-control.h"
  *    #include "aw/aw-device-list.h"
  *    ...
- *    AwDeviceList deviceList{};
+ *    AwDeviceList deviceList = {0};
  *    // Open device list
  *    AwDeviceList_Open(&deviceList, &allocator);
  *    // Poll for devices
  *    AwDeviceList_RefreshList(&deviceList);
  *    // If one or more devices
- *    if (MArraySize(deviceList.devices) {
- *        AwDeviceInfo* deviceInfo = deviceList.devices;
+ *    if (AwDeviceList_NumDevices(&deviceList) > 0) {
+ *        AwDeviceInfo* deviceInfo = &deviceList.devices.data[0];
  *        AwDevice* device = NULL;
  *        // Establish transport for first device
  *        AwDeviceList_OpenDevice(&deviceList, deviceInfo, &device);
- *        AwControl aw{};
+ *        AwControl aw = {0};
  *        // Init control structure
  *        AwControl_Init(&aw, device, &allocator);
  *        // Connect to device with given mode
@@ -456,14 +456,15 @@ AW_EXPORT b32 AwControl_GetEnumsForControl(AwControl* self, u16 controlCode, AwP
 AW_EXPORT int AwControl_GetPendingFiles(AwControl* self);
 
 /**
- * Downloads an image from the cameras buffer.
+ * Downloads an image from the camera buffer.
  *
- * NOTE: downloading an image while there are no images available can cause issues on older pre-2020 camera, including
- * camera crashes and the pending file count to go negative.
+ * Check AwControl_GetPendingFiles() first. Downloading from an empty buffer can crash
+ * some pre-2020 cameras or cause the pending file count to become negative.
  *
- * @param outFile The image contents after it has been downloaded
- * @param outCii Info about the downloaded image
- * @return
+ * @param outFile The downloaded image contents.
+ * @param outCii Information about the downloaded image. On success, free the filename
+ *               with MStrFree(self->allocator, outCii->filename).
+ * @return AW_RESULT_OK on success. If no image is available, outCii->size is zero.
  */
 AW_EXPORT AwResult AwControl_GetCapturedImage(AwControl* self, MMemIO* outFile, AwPtpCapturedImageInfo* outCii);
 
