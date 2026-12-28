@@ -133,6 +133,10 @@ size_t UTF8_ConvertToUTF16(const char* utf8In, size_t inLen, u16* utf16Out, size
     size_t utf16Idx = 0;
 
     while (utf8Idx < inLen && utf8In[utf8Idx] != '\0') {
+        // Check enough input to decode the next character
+        if ((size_t)UTF8_SequenceLength((u8)utf8In[utf8Idx]) > inLen - utf8Idx) {
+            return 0;
+        }
         size_t consumed = 0;
         u32 cp = UTF8_Decode((const u8*)&utf8In[utf8Idx], &consumed);
         if (consumed == 0) {
