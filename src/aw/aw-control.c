@@ -5197,13 +5197,15 @@ AwResult AwControl_GetCapturedImage(AwControl* self, MMemIO* fileOut, AwPtpCaptu
     }
     AW_DEBUG_F("Downloading image... (%.*s format: %s size: %d)", objectInfo.filename.size, objectInfo.filename.str,
         AwGetObjectFormatStr(objectInfo.objectFormat), objectInfo.objectCompressedSize);
-    ciiOut->filename = objectInfo.filename;
-    ciiOut->objectFormat = objectInfo.objectFormat;
-    ciiOut->size = objectInfo.objectCompressedSize;
-    MStrZero(&objectInfo.filename); // ownership has passed to ciiOut
-    Aw_FreeObjectInfo(self->allocator, &objectInfo); // Free any other strings
     r = Aw_GetObject(self, SD_OH_CAPTURED_IMAGE, objectInfo.objectCompressedSize, fileOut);
-    AW_DEBUG_F("Downloaded image size: %d", fileOut->size);
+    if (IS_OK(r)) {
+        ciiOut->filename = objectInfo.filename;
+        ciiOut->objectFormat = objectInfo.objectFormat;
+        ciiOut->size = objectInfo.objectCompressedSize;
+        MStrZero(&objectInfo.filename); // ownership has passed to ciiOut
+        AW_DEBUG_F("Downloaded image size: %u", fileOut->size);
+    }
+    Aw_FreeObjectInfo(self->allocator, &objectInfo);
     return r;
 }
 
