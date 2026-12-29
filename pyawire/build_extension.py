@@ -703,6 +703,7 @@ void Aw_PtpEventArrayFree(MAllocator* allocator, AwPtpEventArray* array);
         "awire._binding",
         """
 #include "aw/aw.h"
+#include "aw/platform/ip/aw-backend-ip.h"
 """,
         sources=all_sources,
         include_dirs=include_dirs,
