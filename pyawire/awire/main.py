@@ -34,16 +34,23 @@ def _usb_bcd_version_as_string(usb_version: int) -> str:
     return f"{(usb_version >> 8) & 0xFF}.{usb_version & 0xFF:02d}"
 
 class AwResultCode(enum.IntEnum):
-    OK = 0
-    TIMEOUT = 1
-    UNSUPPORTED = 2
-    CONNECTION_CLOSED = 3
-    MALFORMED_RESPONSE = 4
-    TRANSPORT_ERROR = 5
-    PTP_FAILURE = 6
-    PARAM_ERROR = 7
-    NOT_SUPPORTED = 8
-    DEVICE_INFO_FAILURE = 9
+    OK = lib.AW_RESULT_OK
+    TIMEOUT = lib.AW_RESULT_TIMEOUT
+    UNSUPPORTED = lib.AW_RESULT_UNSUPPORTED
+    CONNECTION_CLOSED = lib.AW_RESULT_CONNECTION_CLOSED
+    MALFORMED_RESPONSE = lib.AW_RESULT_MALFORMED_RESPONSE
+    TRANSPORT_ERROR = lib.AW_RESULT_TRANSPORT_ERROR
+    PTPIP_NO_CONNECT_UNENCRYPTED = lib.AW_RESULT_PTPIP_NO_CONNECT_UNENCRYPTED
+    PTP_FAILURE = lib.AW_RESULT_PTP_FAILURE
+    PARAM_ERROR = lib.AW_RESULT_PARAM_ERROR
+    NOT_SUPPORTED = lib.AW_RESULT_NOT_SUPPORTED
+    DEVICE_INFO_FAILURE = lib.AW_RESULT_DEVICE_INFO_FAILURE
+    BACKEND_NOT_FOUND = lib.AW_RESULT_BACKEND_NOT_FOUND
+    SSH_REQUIRED = lib.AW_RESULT_SSH_REQUIRED
+    SSH_CONNECT_FAILED = lib.AW_RESULT_SSH_CONNECT_FAILED
+    SSH_HOST_KEY_FAILED = lib.AW_RESULT_SSH_HOST_KEY_FAILED
+    SSH_LOGIN_FAILED = lib.AW_RESULT_SSH_LOGIN_FAILED
+    SSH_FORWARD_FAILED = lib.AW_RESULT_SSH_FORWARD_FAILED
 
 class AwResult:
     def __init__(self, code: int, ptp_code: int = 0):
@@ -1112,6 +1119,9 @@ class AwDeviceInfo:
         self.product: str = _convert_m_str(ffi_device.product)
         self.serial: str = _convert_m_str(ffi_device.serial)
         self.ip_address: str = _convert_m_str(ffi_device.ipAddress)
+        self.mac_address: str = _convert_m_str(ffi_device.macAddress)
+        self.ssh_required = bool(ffi_device.sshRequired)
+        self.pairing_required = bool(ffi_device.pairingRequired)
         self.locator: str = _convert_m_str(ffi_device.locator)
         self.backend_type: int = ffi_device.backendType
         self.usb_vid: int = ffi_device.usbVID
@@ -2001,13 +2011,15 @@ class AwControl:
         mem_io[0].allocator = self._allocator
         cii = ffi.new("AwPtpCapturedImageInfo[1]")
         result = lib.AwControl_GetCapturedImage(self._ffi, mem_io, cii)
-        if result.code == AwResultCode.OK and mem_io[0].size:
-            filename = _convert_m_str(cii[0].filename)
-            data = bytes(ffi.buffer(mem_io[0].mem, mem_io[0].size))
+        try:
+            if result.code == AwResultCode.OK and mem_io[0].size:
+                filename = _convert_m_str(cii[0].filename)
+                data = bytes(ffi.buffer(mem_io[0].mem, mem_io[0].size))
+                return AwCapturedFile(filename, data)
+            return None
+        finally:
+            lib.Aw_StrFree(self._allocator, ffi.addressof(cii[0], "filename"))
             lib.Aw_MemIOFree(mem_io)
-            return AwCapturedFile(filename, data)
-        lib.Aw_MemIOFree(mem_io)
-        return None
 
     def _wait_for_condition(self, condition_func: typing.Callable[[], typing.Any],
                             stage: AwCaptureStage, workflow: AwImageCaptureWorkflow, label: str) -> typing.Any:
@@ -2185,6 +2197,15 @@ class AwDevice:
     def __del__(self) -> None:
         self.close()
 
+class AwFeature(enum.IntFlag):
+    BACKEND_WIA = lib.AW_FEATURE_BACKEND_WIA
+    BACKEND_LIBUSBK = lib.AW_FEATURE_BACKEND_LIBUSBK
+    BACKEND_IOKIT = lib.AW_FEATURE_BACKEND_IOKIT
+    BACKEND_LIBUSB = lib.AW_FEATURE_BACKEND_LIBUSB
+    BACKEND_IP = lib.AW_FEATURE_BACKEND_IP
+    SSH = lib.AW_FEATURE_SSH
+
+
 class AwDeviceList:
     """
     Manager for discovering and listing Sony camera devices.
@@ -2193,6 +2214,11 @@ class AwDeviceList:
     across various backends (LibUSBK, LibUSB, WIA, and TCP/IP). It tracks which
     devices are available and which are currently open.
     """
+    @staticmethod
+    def has_feature(flags: AwFeature) -> bool:
+        """Return whether this build includes all requested features, even before open()."""
+        return bool(lib.AwHasFeature(flags))
+
     def __init__(self, use_system_libusbk: bool = False) -> None:
         self._devlist = ffi.new("AwDeviceList[1]")
         self._devlist[0].backendConfig.useSystemLibusbK = use_system_libusbk
@@ -2308,12 +2334,22 @@ class AwDeviceList:
             self._read_device_list()
         return updated
 
-    def open_device(self, device_info: AwDeviceInfo) -> typing.Tuple[typing.Optional[AwDevice], AwResult]:
+    def open_device(self, device_info: AwDeviceInfo, *, ssh_username: typing.Optional[str] = None,
+                    ssh_password: typing.Optional[str] = None, ssh_fingerprint: typing.Optional[str] = None,
+                    ssh_port: int = 22,
+                    pairing_guid: typing.Optional[bytes] = None,
+                    pairing_name: typing.Optional[str] = None) -> typing.Tuple[typing.Optional[AwDevice], AwResult]:
         """
         Open a device from the list.
 
         Args:
             device_info: The info of the device to open.
+            ssh_username: Camera Access Authentication username. SSH options force SSH.
+            ssh_password: Camera Access Authentication password.
+            ssh_fingerprint: Trusted SHA256:... host fingerprint from the camera.
+            ssh_port: Camera SSH port (default 22).
+            pairing_guid: 16 PTP/IP initiator bytes in wire order. Defaults to b"AlphaWire PTP IP".
+            pairing_name: Name displayed by the camera during pairing. Defaults to "AlphaWire".
 
         Returns:
             A tuple of (AwDevice object or None, AwResult).
@@ -2339,7 +2375,30 @@ class AwDeviceList:
 
         device_out = ffi.new("AwDevice**")
         ffi_device_info = ffi.addressof(self._devlist[0].devices.data[match_index])
-        result = lib.AwDeviceList_OpenDevice(self._devlist, ffi_device_info, device_out)
+        if pairing_guid is not None and (not isinstance(pairing_guid, bytes) or len(pairing_guid) != 16):
+            return None, AwResult(AwResultCode.PARAM_ERROR)
+        if pairing_name is not None and (not isinstance(pairing_name, str) or not pairing_name or "\0" in pairing_name):
+            return None, AwResult(AwResultCode.PARAM_ERROR)
+        guid_buffer = ffi.new("u8[16]", pairing_guid) if pairing_guid is not None else ffi.NULL
+        name_buffer = ffi.new("char[]", pairing_name.encode("utf-8")) if pairing_name is not None else ffi.NULL
+        credentials = (ssh_username, ssh_password, ssh_fingerprint)
+        if ssh_port != 22 or any(value is not None for value in credentials):
+            if (not isinstance(ssh_port, int) or not 1 <= ssh_port <= 65535 or
+                    any(not isinstance(value, str) or not value or "\0" in value for value in credentials)):
+                return None, AwResult(AwResultCode.PARAM_ERROR)
+            buffers = [ffi.new("char[]", value.encode("utf-8")) for value in credentials]
+            settings = ffi.new("AwIpParams *", [*buffers, ssh_port, guid_buffer, name_buffer])
+            try:
+                result = lib.AwIp_OpenDevice(self._devlist, ffi_device_info, settings, device_out)
+            finally:
+                ffi.memmove(buffers[1], bytes(ffi.sizeof(buffers[1])), ffi.sizeof(buffers[1]))
+        elif device_info.ssh_required:
+            return None, AwResult(AwResultCode.SSH_REQUIRED)
+        elif pairing_guid is not None or pairing_name is not None:
+            settings = ffi.new("AwIpParams *", {"pairingGuid": guid_buffer, "pairingName": name_buffer})
+            result = lib.AwIp_OpenDevice(self._devlist, ffi_device_info, settings, device_out)
+        else:
+            result = lib.AwDeviceList_OpenDevice(self._devlist, ffi_device_info, device_out)
         if result.code == AwResultCode.OK:
             device = AwDevice(device_out[0], self)
             self._devices.append(device)

@@ -1153,7 +1153,8 @@ AwResult AwIokitDeviceList_ReleaseList_(AwBackend* backend) {
     return AwIokitDeviceList_ReleaseList(self);
 }
 
-AwResult AwIokitDeviceList_OpenDevice_(AwBackend* backend, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
+AwResult AwIokitDeviceList_OpenDevice_(AwBackend* backend, AwDeviceInfo* deviceInfo, void* backendParams, AwDevice** deviceOut) {
+    (void)backendParams;
     AwIokitDeviceList* self = backend->self;
     return AwIokitDeviceList_OpenDevice(self, deviceInfo, deviceOut);
 }

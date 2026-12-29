@@ -40,8 +40,9 @@ alphawire_sources = files(
 ptp_ip_sources = files(
   'src/mlib/msock.c',
   'src/mlib/mxml.c',
+  'src/aw/platform/ip/aw-backend-ip.c',
   'src/aw/platform/ip/http-client.c',
-  'src/aw/platform/ip/aw-backend-ip.c'
+  'src/aw/platform/ip/ip-stream.c',
 )
 
 
@@ -93,6 +94,35 @@ elif host_system == 'linux'
   endif
 endif
 
+if get_option('ssh')
+  cmake = import('cmake')
+  tls_options = cmake.subproject_options()
+  tls_options.add_cmake_defines({
+    'ENABLE_TESTING': false, 'ENABLE_PROGRAMS': false,
+    'MBEDTLS_FATAL_WARNINGS': false, 'CMAKE_POSITION_INDEPENDENT_CODE': true,
+  })
+  tls = cmake.subproject('mbedtls', options: tls_options)
+
+  tls_dir = import('keyval').load('subprojects/mbedtls.wrap')['directory']
+  tls_include = meson.project_source_root() / 'subprojects' / tls_dir / 'include'
+  ssh_options = cmake.subproject_options()
+  ssh_options.add_cmake_defines({
+    'BUILD_SHARED_LIBS': false, 'BUILD_STATIC_LIBS': true,
+    'BUILD_TESTING': false, 'BUILD_EXAMPLES': false,
+    'CMAKE_POSITION_INDEPENDENT_CODE': true, 'CRYPTO_BACKEND': 'mbedTLS',
+    'MBEDTLS_INCLUDE_DIR': tls_include,
+    'MBEDCRYPTO_LIBRARY:STRING': 'mbedcrypto',
+  })
+  # Meson filters sibling subproject paths from CMake's include directories.
+  ssh_options.append_compile_args('c', '-I' + tls_include)
+  ssh = cmake.subproject('libssh2', options: ssh_options)
+  alphawire_c_args += ['-DAW_ENABLE_SSH']
+  if host_system == 'windows'
+    alphawire_lib_deps += cc.find_library('bcrypt')
+  endif
+  alphawire_lib_deps += [ssh.dependency('libssh2_static'), tls.dependency('mbedcrypto'), dependency('threads')]
+endif
+
 alphawire_lib = both_libraries('alphawire',
   alphawire_sources,
   include_directories : inc,
@@ -131,6 +161,7 @@ ui_sources = files(
   'src/mlib/mlib-log-stdlib.c',
   'src/mlib/mlib.c',
   'src/mlib/utf8.c',
+  'src/ui/ui-credentials.cpp',
   'src/ui/ui-live-view.cpp',
   'src/ui/ui-main.cpp'
 )

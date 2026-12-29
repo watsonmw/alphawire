@@ -16,7 +16,7 @@
 #include "platform/ip/aw-backend-ip.h"
 #endif
 
-static AwBackendType sBackends[] = {
+static const AwBackendType sBackends[] = {
 #ifdef AW_ENABLE_IOKIT
     AW_BACKEND_IOKIT,
 #endif
@@ -34,12 +34,24 @@ static AwBackendType sBackends[] = {
 #endif
 };
 
+b32 AwHasFeature(u32 flags) {
+    u32 available = 0;
+    for (size_t i = 0; i < MStaticArraySize(sBackends); ++i) {
+        available |= 1u << sBackends[i];
+    }
+#if defined(AW_ENABLE_IP) && defined(AW_ENABLE_SSH)
+    available |= AW_FEATURE_SSH;
+#endif
+    return flags != 0 && (available & flags) == flags;
+}
+
 static void CopyDeviceInfo(AwDeviceList* self, const AwDeviceInfo* src, AwDeviceInfo* dest) {
     *dest = *src;
     dest->manufacturer = MStrMakeCopyLen(self->allocator, src->manufacturer.str, src->manufacturer.size);
     dest->product = MStrMakeCopyLen(self->allocator, src->product.str, src->product.size);
     dest->serial = MStrMakeCopyLen(self->allocator, src->serial.str, src->serial.size);
     dest->ipAddress = MStrMakeCopyLen(self->allocator, src->ipAddress.str, src->ipAddress.size);
+    dest->macAddress = MStrMakeCopyLen(self->allocator, src->macAddress.str, src->macAddress.size);
     dest->locator = MStrMakeCopyLen(self->allocator, src->locator.str, src->locator.size);
 }
 
@@ -48,6 +60,7 @@ static void FreeDeviceInfo(AwDeviceList* self, AwDeviceInfo* deviceInfo) {
     MStrFree(self->allocator, deviceInfo->product);
     MStrFree(self->allocator, deviceInfo->serial);
     MStrFree(self->allocator, deviceInfo->ipAddress);
+    MStrFree(self->allocator, deviceInfo->macAddress);
     MStrFree(self->allocator, deviceInfo->locator);
 }
 
@@ -150,12 +163,7 @@ AwBackend* AwDeviceList_GetBackend(AwDeviceList* self, AwBackendType backendType
 void AwDeviceList_ReleaseList(AwDeviceList* self, b32 free) {
     AW_TRACE("AwDeviceList_ReleaseList");
     MArrayEachPtr(self->devices, it) {
-        AwDeviceInfo* deviceInfo = it.p;
-        MStrFree(self->allocator, deviceInfo->manufacturer);
-        MStrFree(self->allocator, deviceInfo->product);
-        MStrFree(self->allocator, deviceInfo->serial);
-        MStrFree(self->allocator, deviceInfo->ipAddress);
-        MStrFree(self->allocator, deviceInfo->locator);
+        FreeDeviceInfo(self, it.p);
     }
     if (free) {
         MArrayFree(self->allocator, self->devices);
@@ -234,7 +242,8 @@ b32 AwDeviceList_IsRefreshingList(AwDeviceList* self) {
     return FALSE;
 }
 
-AwResult AwDeviceList_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
+AwResult AwDeviceList_OpenDeviceWithParams(AwDeviceList* self, AwDeviceInfo* deviceInfo,
+                                           void* backendParams, AwDevice** deviceOut) {
     AW_TRACE("AwDeviceList_OpenDevice");
     AW_INFO_F("Opening device %.*s (%.*s)...", deviceInfo->product.size, deviceInfo->product.str,
         deviceInfo->manufacturer.size, deviceInfo->manufacturer.str);
@@ -247,7 +256,7 @@ AwResult AwDeviceList_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, A
     AwDevice* device = MMallocZ(self->allocator, sizeof(AwDevice));
     MArrayAdd(self->allocator, self->openDevices, device);
     device->backendType = deviceInfo->backendType;
-    AwResult r = backend->openDevice(backend, deviceInfo, &device);
+    AwResult r = backend->openDevice(backend, deviceInfo, backendParams, &device);
     if (r.code == AW_RESULT_OK) {
         CopyDeviceInfo(self, deviceInfo, &device->deviceInfo);
         *deviceOut = device;
@@ -256,6 +265,10 @@ AwResult AwDeviceList_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, A
         MFree(self->allocator, device, sizeof(AwDevice));
     }
     return r;
+}
+
+AwResult AwDeviceList_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
+    return AwDeviceList_OpenDeviceWithParams(self, deviceInfo, NULL, deviceOut);
 }
 
 AwResult AwDeviceList_CloseDevice(AwDeviceList* self, AwDevice* device) {

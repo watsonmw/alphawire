@@ -1,6 +1,6 @@
 # AlphaWire
 
-A C library for controlling Sony Alpha cameras via USB connection, with a focus on minimal dependencies and broad camera
+A C library for controlling Sony Alpha cameras over USB or PTP/IP, with a focus on minimal dependencies and broad camera
 support.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -34,19 +34,14 @@ Build Systems:
 > trademarks of Sony Corporation.
 
 
-## UI Examples
+## Desktop apps
 
-### Single Camera UI (alpawireui)
+| App | Use it to |
+| --- | --- |
+| `alphawireui` | Control one camera, monitor live view, inspect PTP properties and events, and troubleshoot connections. |
+| `awiremulti` | Preview multiple cameras in a grid, trigger their shutters together, and group downloads by capture. |
 
-- Live view
-- Camera controls
-- PTP properties and controls inspection 
-
-### Multi Camera UI (awiremulti)
-
-- Connect to multiple cameras at the same time
-- Shutter press and download images from all cameras
-- Auto connects / disconnects to cameras as they are added or removed
+See the [desktop app guide](docs/apps.md) for build commands, camera setup and file locations.
 
 ## Library Features
 
@@ -79,26 +74,14 @@ camera.
 - libusb
 - TCP/IP
 
-## Demo Application
-A GUI application is included for camera control and PTP protocol debugging.
-
-### Features
-- PTP property/control inspection and modification
-- Live view monitoring
-- Focus control and image capture
-- Camera settings management
-- Protocol debugging tools
-- Fast image download
-
 ### Limitations
-- PTPIP backend doesnt support SSL
 - Many properties not implemented (missing naming / description - but can still be controlled/inspected)
 - No ARW / image processing (outside of scope)
 - Limited workarounds for specific cameras, you'll have to test your workflows for the cameras you target
 
 ## Roadmap
 - [ ] Build System Improvements
-   - Packaged releases for UI application
+   - Packaged releases for desktop apps
 - [ ] API Development
    - Descriptions for each property
    - Expand Python convenience API

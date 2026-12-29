@@ -15,6 +15,7 @@
 #endif
 
 #include "ui-live-view.h"
+#include "ui-ip-login.h"
 
 struct UiPtpProperty {
     char propCode[32];
@@ -268,11 +269,14 @@ struct AppContext {
         AwDeviceList_RefreshList(&deviceList);
     }
 
-    void Connect() {
+    IpLogin login;
+
+    void Connect(IpLogin* prompt = nullptr) {
         if (selectedDeviceIndex < MArraySize(deviceList.devices)) {
             AwDeviceInfo* deviceInfo = deviceList.devices.data + selectedDeviceIndex;
             DisconnectDevice();
-            AwResult r = AwDeviceList_OpenDevice(&deviceList, deviceInfo, &device);
+            AwResult r = prompt ? prompt->Open(deviceList, *deviceInfo, &device)
+                                : AwDeviceList_OpenDevice(&deviceList, deviceInfo, &device);
             if (r.code == AW_RESULT_OK) {
                 MAllocatorMakeClibHeap(&deviceAllocator);
                 deviceAllocator.name = (char*)"AwDevice";
@@ -286,6 +290,10 @@ struct AppContext {
                         connected = true;
                     }
                 }
+            }
+            if (prompt && device && !connected) {
+                prompt->error = "Camera control connection failed.";
+                DisconnectDevice();
             }
         }
         propTable.reset();

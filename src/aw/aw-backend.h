@@ -42,13 +42,17 @@ typedef struct AwDeviceInfo {
     AwBackendType backendType;
     MStr manufacturer;
     MStr product;
-    MStr serial;
+    MStr serial; // Camera serial, can be actual serial that appears on the camera label, but is not always.
     MStr ipAddress;
+    MStr macAddress; // IP discovery: X_MacAddress with the device UDN suffix as fallback
     u16 usbVID;
     u16 usbPID;
     u16 usbVersion;
     MStr locator;  // locator for device that is stable between refreshes - backend specific format
     u32 backendId; // internal backend id - up to the backend how to assign
+    // Unauthenticated discovery hints. Both false for devices without descriptors.
+    b32 sshRequired;
+    b32 pairingRequired;
 } AwDeviceInfo;
 
 typedef MArray(AwDeviceInfo) AwDeviceInfoArray;
@@ -80,7 +84,7 @@ typedef AwResult (*AwBackend_RefreshList_Func)(struct AwBackend* backend, AwDevi
 typedef b32 (*AwBackend_IsRefreshingList_Func)(struct AwBackend* backend);
 typedef b32 (*AwBackend_PollListUpdates_Func)(struct AwBackend* backend, AwDeviceInfoArray* deviceList);
 typedef AwResult (*AwBackend_ReleaseList_Func)(struct AwBackend* backend);
-typedef AwResult (*AwBackend_OpenDevice_Func)(struct AwBackend* backend, AwDeviceInfo* deviceInfo, AwDevice** deviceOut);
+typedef AwResult (*AwBackend_OpenDevice_Func)(struct AwBackend* backend, AwDeviceInfo* deviceInfo, void* backendParams, AwDevice** deviceOut);
 typedef AwResult (*AwBackend_CloseDevice_Func)(struct AwBackend* backend, AwDevice* device);
 
 // Generic backend

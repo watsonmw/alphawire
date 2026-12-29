@@ -237,11 +237,11 @@ b32 Http_Get(MAllocator* allocator, MStrView url, HttpResponse* outResponse) {
     MMemInitEmpty(&memIo, allocator);
     MStrAppendf(&memIo,
         "GET %.*s HTTP/1.1\r\n"
-        "Host: %.*s\r\n"
+        "Host: %.*s:%d\r\n"
         "Connection: close\r\n"
         "\r\n",
         parsedUrl.path.size, parsedUrl.path.str,
-        parsedUrl.host.size, parsedUrl.host.str);
+        parsedUrl.host.size, parsedUrl.host.str, parsedUrl.port);
 
     MSockSendAll(sock, &memIo);
     MMemFree(&memIo);

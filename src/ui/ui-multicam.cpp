@@ -15,6 +15,7 @@
 // - Commands are sent to each camera for processing in the background
 
 #include "ui-main.h"
+#include "ui-ip-login.h"
 #include "ui-live-view.h"
 #include "ui-multicam-capture.h"
 
@@ -30,6 +31,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <list>
+#include <set>
 #include <map>
 #include <mutex>
 #include <string>
@@ -71,11 +73,19 @@ bool LostConnection(AwResult result) {
            result.code == AW_RESULT_TIMEOUT;
 }
 
+// Discovery can recreate a disconnected camera on every scan.
+struct ConnectionState {
+    bool triedSavedLogin = false;
+    bool promptAfterFailure = false;
+    Clock::time_point retry{};
+};
+
 // Enumeration, device handles and GL textures belong to the UI thread. Each worker
 // serializes its camera's PTP traffic and publishes only the most recent JPEG.
 struct Camera {
     AwDeviceList& list;
     CameraCaptures& captures;
+    ConnectionState& connection;
     std::string locator, label;
     char nameEdit[sizeof(CameraCaptures::name)]{};
     AwDevice* device = nullptr;
@@ -94,11 +104,11 @@ struct Camera {
     ImTextureID texture = 0;
     i32 width = 0, height = 0;
     bool seen = false;
+    bool controlConnectFailed = false;
     bool sent[std::size(buttons)]{};
-    Clock::time_point retry{};
 
-    Camera(AwDeviceList& list, AwDeviceInfo& info, CameraCaptures& captures)
-        : list(list), captures(captures), locator(DeviceLocator(info)) {
+    Camera(AwDeviceList& list, AwDeviceInfo& info, CameraCaptures& captures, ConnectionState& connection)
+        : list(list), captures(captures), connection(connection), locator(DeviceLocator(info)) {
         std::snprintf(nameEdit, sizeof(nameEdit), "%s", captures.name);
         label = String(info.product);
         if (label.empty()) {
@@ -123,15 +133,26 @@ struct Camera {
 #endif
     }
 
-    void Open(AwDeviceInfo& info, bool preview) {
-        if (device || Clock::now() < retry) {
+    void Open(AwDeviceInfo& info, bool preview, IpLogin* prompt = nullptr) {
+        if (device || Clock::now() < connection.retry) {
             return;
         }
-        if (AwDeviceList_OpenDevice(&list, &info, &device).code != AW_RESULT_OK) {
+        if (!prompt && info.sshRequired) {
+            status = AwHasFeature(AW_FEATURE_SSH) ? "SSH login required" : "SSH required but unavailable in this build";
+            return;
+        }
+        AwResult result = prompt ? prompt->Open(list, info, &device) : AwDeviceList_OpenDevice(&list, &info, &device);
+        if (result.code != AW_RESULT_OK) {
+            if (prompt) {
+                status = "Camera access required";
+                return;
+            }
             status = "Open failed - retrying";
-            retry = Clock::now() + 5s;
+            connection.retry = Clock::now() + 5s;
             return;
         }
+        connection.triedSavedLogin = false;
+        controlConnectFailed = info.sshRequired;
         std::fill_n(sent, std::size(sent), false);
         stopping = false;
         finished = false;
@@ -156,12 +177,13 @@ struct Camera {
         }
         Stop();
         worker.join();
+        connection.promptAfterFailure = controlConnectFailed;
         MMemFree(&pending);
         MMemFree(&display);
         UiPtpTextureRelease(&texture);
         AwDeviceList_CloseDevice(&list, device);
         device = nullptr;
-        retry = Clock::now() + 5s;
+        connection.retry = Clock::now() + 5s;
     }
 
     void Send(const Command& command) {
@@ -178,6 +200,7 @@ struct Camera {
         AwControl aw{};
         if (AwControl_Init(&aw, device, &allocator).code == AW_RESULT_OK) {
             if (AwControl_Connect(&aw, SDI_EXTENSION_VERSION_300).code == AW_RESULT_OK) {
+                controlConnectFailed = false;
                 connected = true;
                 Stream(aw);
                 connected = false;
@@ -377,7 +400,12 @@ void SDLCALL FolderSelected(void*, const char* const* paths, int) {
 
 struct MulticamUi : UiApplication {
     AwDeviceList devices{};
+    IpLogin login;
+    std::set<std::string> sshCameras;
+    Camera* pendingCamera = nullptr;
+    AwDeviceInfo* pendingInfo = nullptr;
     std::map<std::string, CameraCaptures> captures;
+    std::map<std::string, ConnectionState> connections;
     std::list<Camera> cameras;
     std::string startup;
     std::string directory = "captures";
@@ -396,10 +424,16 @@ struct MulticamUi : UiApplication {
     void Discover() {
         auto now = Clock::now();
         for (auto& camera : cameras) {
-            if (camera.device && (camera.device->disconnected || camera.finished)) {
+            // The IP worker detects timeouts itself and publishes completion via finished.
+            if (camera.device && (camera.finished ||
+                (camera.device->backendType != AW_BACKEND_IP && camera.device->disconnected))) {
                 camera.status = "Disconnected - retrying";
                 camera.Close();
             }
+        }
+        // Keep the selected device and its discovery entry stable while the dialog is open.
+        if (pendingCamera) {
+            return;
         }
         // libusb and libusbK have no hotplug notifications. IP results arrive
         // asynchronously and connected cameras may stop advertising altogether.
@@ -418,13 +452,22 @@ struct MulticamUi : UiApplication {
         MArrayEachPtr(devices.devices, it) {
             auto& info = *it.p;
             auto locator = DeviceLocator(info);
+            // A missing descriptor on a later scan must not downgrade automatic reconnects.
+            if (info.sshRequired) {
+                sshCameras.insert(locator);
+            } else if (sshCameras.count(locator)) {
+                info.sshRequired = TRUE;
+                info.pairingRequired = FALSE;
+            }
             auto camera = std::find_if(cameras.begin(), cameras.end(),
                 [&](const Camera& c) { return c.locator == locator; });
             if (camera == cameras.end()) {
                 auto& state = captures.try_emplace(locator, captures.size() + 1, startup).first->second;
                 state.directory = directory;
                 state.automatic = automatic;
-                camera = cameras.emplace(cameras.end(), devices, info, state);
+                auto key = info.sshRequired ? IpLogin::CameraKey(info) : std::string{};
+                auto& connection = connections[key.empty() ? locator : key];
+                camera = cameras.emplace(cameras.end(), devices, info, state, connection);
             }
             camera->seen = true;
             camera->Open(info, live);
@@ -436,8 +479,9 @@ struct MulticamUi : UiApplication {
 
     static void SameLineIfFits(const char* label, float extra = 40) {
         float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-        if (ImGui::GetItemRectMax().x + ImGui::CalcTextSize(label).x + extra < right)
+        if (ImGui::GetItemRectMax().x + ImGui::CalcTextSize(label).x + extra < right) {
             ImGui::SameLine();
+        }
     }
 
     void CaptureControls() {
@@ -448,9 +492,13 @@ struct MulticamUi : UiApplication {
             manual = ImGui::Button("Download pending");
         }
         SameLineIfFits("Camera names...");
-        if (ImGui::Button("Camera names...")) ImGui::OpenPopup("Camera names");
+        if (ImGui::Button("Camera names...")) {
+            ImGui::OpenPopup("Camera names");
+        }
         if (ImGui::BeginPopup("Camera names")) {
-            if (cameras.empty()) ImGui::TextDisabled("No cameras connected");
+            if (cameras.empty()) {
+                ImGui::TextDisabled("No cameras connected");
+            }
             for (auto& camera : cameras) {
                 auto& state = camera.captures;
                 ImGui::PushID(&state);
@@ -458,7 +506,9 @@ struct MulticamUi : UiApplication {
                 bool enter = ImGui::InputText("##Name", camera.nameEdit, sizeof(camera.nameEdit),
                                               ImGuiInputTextFlags_EnterReturnsTrue);
                 bool valid = CameraCaptures::ValidName(camera.nameEdit);
-                if (!valid) ImGui::SetItemTooltip("Use a filename without path separators or reserved characters");
+                if (!valid) {
+                    ImGui::SetItemTooltip("Use a filename without path separators or reserved characters");
+                }
                 ImGui::SameLine();
                 ImGui::BeginDisabled(!valid || std::strcmp(camera.nameEdit, state.name) == 0);
                 if ((ImGui::Button("Apply") || enter) && valid) {
@@ -535,8 +585,12 @@ struct MulticamUi : UiApplication {
                 ImGui::Checkbox(buttons[i].label, &pressed[i]);
             }
             std::string stamp;
-            if (buttons[i].code == DPC_SHUTTER && pressed[i]) stamp = CaptureTimestamp();
-            for (auto& camera : cameras) camera.Send({i, pressed[i], stamp});
+            if (buttons[i].code == DPC_SHUTTER && pressed[i]) {
+                stamp = CaptureTimestamp();
+            }
+            for (auto& camera : cameras) {
+                camera.Send({i, pressed[i], stamp});
+            }
         }
         ImGui::EndDisabled();
         SameLineIfFits("Live view");
@@ -546,6 +600,58 @@ struct MulticamUi : UiApplication {
             }
         }
         CaptureControls();
+        MArrayEachPtr(devices.devices, it) {
+            auto& info = *it.p;
+            if (!info.sshRequired && !info.pairingRequired) {
+                continue;
+            }
+            for (auto& camera : cameras) {
+                auto& connection = camera.connection;
+                if (!camera.device && camera.locator == DeviceLocator(info) && Clock::now() >= connection.retry) {
+                    std::string button = "Connect " + String(info.ipAddress);
+                    bool clicked = ImGui::Button(button.c_str());
+                    bool trySaved = info.sshRequired && !connection.triedSavedLogin;
+                    if (!pendingCamera && (clicked || trySaved)) {
+                        connection.triedSavedLogin = true;
+                        if (connection.promptAfterFailure || !trySaved) {
+                            login.Begin(info);
+                            login.ClearPassword();
+                            login.automatic = false;
+                            if (connection.promptAfterFailure) {
+                                connection.promptAfterFailure = false;
+                                login.error = "Camera control connection failed.";
+                            }
+                        } else if (login.Begin(info, !clicked)) {
+                            camera.Open(info, live, &login);
+                            if (camera.device) {
+                                continue;
+                            }
+                        } else if (!clicked) {
+                            continue;
+                        }
+                        pendingCamera = &camera;
+                        pendingInfo = &info;
+                        ImGui::OpenPopup("Camera access");
+                    }
+                }
+            }
+        }
+        if (login.saveFailed) {
+            ImGui::TextUnformatted("Could not write the camera login file.");
+        }
+        if (pendingCamera && ImGui::BeginPopupModal("Camera access", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (login.Draw(*pendingInfo)) {
+                pendingCamera->Open(*pendingInfo, live, &login);
+                if (pendingCamera->device) {
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::EndPopup();
+        }
+        if (!ImGui::IsPopupOpen("Camera access")) {
+            pendingCamera = nullptr;
+            pendingInfo = nullptr;
+        }
         ImGui::Separator();
     }
 

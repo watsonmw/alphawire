@@ -20,20 +20,20 @@ extern "C" {
  *
  * @code{.c}
  *    #include "aw/aw-control.h"
- *    #include "aw/paw-device-list.h"
+ *    #include "aw/aw-device-list.h"
  *    ...
- *    AwDeviceList deviceList{};
+ *    AwDeviceList deviceList = {0};
  *    // Open device list
- *    AwDeviceList_Open(&deviceList, allocator);
+ *    AwDeviceList_Open(&deviceList, &allocator);
  *    // Poll for devices
  *    AwDeviceList_RefreshList(&deviceList);
  *    // If one or more devices
- *    if (MArraySize(awDeviceList.devices) {
- *        AwDeviceInfo* deviceInfo = deviceList.devices;
+ *    if (AwDeviceList_NumDevices(&deviceList) > 0) {
+ *        AwDeviceInfo* deviceInfo = &deviceList.devices.data[0];
  *        AwDevice* device = NULL;
  *        // Establish transport for first device
  *        AwDeviceList_OpenDevice(&deviceList, deviceInfo, &device);
- *        AwControl aw{};
+ *        AwControl aw = {0};
  *        // Init control structure
  *        AwControl_Init(&aw, device, &allocator);
  *        // Connect to device with given mode
@@ -50,6 +50,25 @@ typedef struct AwDeviceList {
     MAllocator* allocator;
     AwLog logger;
 } AwDeviceList;
+
+typedef enum {
+    AW_FEATURE_BACKEND_WIA     = 1u << AW_BACKEND_WIA,
+    AW_FEATURE_BACKEND_LIBUSBK = 1u << AW_BACKEND_LIBUSBK,
+    AW_FEATURE_BACKEND_IOKIT   = 1u << AW_BACKEND_IOKIT,
+    AW_FEATURE_BACKEND_LIBUSB  = 1u << AW_BACKEND_LIBUSB,
+    AW_FEATURE_BACKEND_IP      = 1u << AW_BACKEND_IP,
+    AW_FEATURE_SSH             = 1u << 16,
+} AwFeature;
+
+/**
+ * Checks which features the linked library includes without opening a device list.
+ * Use AwDeviceList_GetBackend() to check whether a backend initialized successfully.
+ *
+ * @param flags Bitwise OR of the requested AwFeature flags.
+ * @return TRUE if all requested features are included, FALSE otherwise.
+ *         Zero or any unknown flag returns FALSE.
+ */
+AW_EXPORT b32 AwHasFeature(u32 flags);
 
 /**
  * Opens the AwDeviceList by initializing and configuring available backends.
@@ -77,7 +96,7 @@ AW_EXPORT b32 AwDeviceList_Open(AwDeviceList* self, MAllocator* allocator);
 AW_EXPORT b32 AwDeviceList_Close(AwDeviceList* self);
 
 /**
- * @brief Refreshes the list of PTP devices by clearing the current list and updating it.
+ * Refreshes the list of PTP devices by clearing the current list and updating it.
  *
  * This function updates the state of the device list and populates it with the
  * latest set of devices available from all backends.
@@ -132,16 +151,21 @@ AW_EXPORT size_t AwDeviceList_NumDevices(AwDeviceList* self);
 
 /**
  * Connects to a device listed in the given AwDeviceList, using the specified device's transport.
- * Returns the connected device if successful.
+ * For first-time direct pairing, open the camera pairing menu before calling this function.
  *
  * @param self A pointer to the AwDeviceList instance managing the devices.
  * @param deviceInfo A pointer to the AwDeviceInfo structure containing information
  *                   about the device to connect.
  * @param deviceOut A pointer to a pointer that will be set to the connected AwDevice
  *                  instance if the connection is successful.
- * @return AwResult.code == AW_RESULT_OK if the device was successfully disconnected.
+ * @return AwResult.code == AW_RESULT_OK if the device was successfully connected.
+ *         AwResult.code == AW_RESULT_SSH_REQUIRED for an SSH-enabled camera.
  */
 AW_EXPORT AwResult AwDeviceList_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, AwDevice** deviceOut);
+
+// Internal entry point for backend wrappers with concreate backendParams
+AwResult AwDeviceList_OpenDeviceWithParams(AwDeviceList* self, AwDeviceInfo* deviceInfo,
+                                           void* backendParams, AwDevice** deviceOut);
 
 /**
  * Disconnects from the specified device's transport.

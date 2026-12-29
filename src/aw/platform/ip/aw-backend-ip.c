@@ -1,11 +1,13 @@
 #include "aw/platform/ip/aw-backend-ip.h"
 
+#include "ip-stream.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "mlib/msock.h"
 #include "mlib/mxml.h"
+#include "mlib/utf8.h"
 
 #include "aw/platform/ip/http-client.h"
 #include "aw/platform/usb-const.h"
@@ -41,8 +43,6 @@ typedef enum PTPIpInitFailError {
     PTPIP_FAIL_INVALID_GUID = 0x00000004,
 } PTPIpInitFailError;
 
-const i16 PTPIP_PORT = 15740;
-
 
 // SSDP Multicast IP address is 239.255.255.250
 #define SSDP_MULTICAST_ADDR 0xEFFFFFFA
@@ -63,14 +63,10 @@ static const char * AwIp_GetInitFailErrorString(u32 failureCode) {
 }
 
 typedef struct {
-    MSock dataSock;
-    u32 sessionId; // Session id for device connection
-    u32 transactionId; // Next requestion transaction id
-
-    // Event socket
-    MSock eventSock;
-    MMemIO eventMem; // Event buffer for reading and parsing events (reused across calls)
-    u32 eventSockTimeoutMilliseconds; // Cached timeout for event socket operations in milliseconds
+    AwIpStreams streams;
+    u32 sessionId;
+    u32 timeoutMilliseconds;
+    MMemIO eventMem;
 } AwIpDevice;
 
 typedef struct {
@@ -111,8 +107,7 @@ static AwResult AwIp_CloseDevice(AwPtpIpBackend* backend, AwDevice* device) {
     if (dev == NULL) {
         return (AwResult){.code=AW_RESULT_OK};
     }
-    MSockClose(dev->dataSock);
-    MSockClose(dev->eventSock);
+    AwIp_CloseStreams(&dev->streams);
 
     // Free event buffer if allocated
     MMemFree(&dev->eventMem);
@@ -138,6 +133,7 @@ static AwResult AwIp_Close(AwPtpIpBackend* backend) {
     AwIp_ReleaseList(backend);
     AwIp_ClearSdpRecvBufs(backend);
     MArrayFree(backend->allocator, backend->openDevices);
+    MSockClose(backend->discoverySock);
     MSockDeinit();
     return (AwResult){.code=AW_RESULT_OK};
 }
@@ -162,37 +158,28 @@ static void AwDeviceIp_FreeBuffer(AwDevice* self, AwBufferType type, void* dataM
     }
 }
 
-static int TcpReadBytesIntoBuffer(MSock socket, MMemIO* in, MMemIO* inRead, u32 bytesToRead) {
+static int ReadBytesIntoBuffer(AwIpStream* stream, MMemIO* in, MMemIO* inRead, u32 bytesToRead) {
     i32 bytesRead = in->size - inRead->size;
     while (bytesToRead > (u32)bytesRead) {
+        if (stream->deadline && MTimerMilliseconds() >= stream->deadline) {
+            return -1;
+        }
         i32 memSize = in->capacity - in->size;
         if (memSize < 1024) {
-            MMemGrowBytes(in, 1024 - memSize);
+            MMemGrowBytes(in, 1024);
             inRead->mem = in->mem;
             inRead->capacity = in->capacity;
             memSize = in->capacity - in->size;
         }
         char* mem = (char*)(in->mem + in->size);
-        int r = recv(socket, mem, memSize, 0);
+        int r = AwIp_Read(stream, mem, memSize);
         if (r == -1 || r == 0) {
             return r;
         }
         bytesRead += r;
         in->size += r;
     }
-    return bytesRead;
-}
-
-static int TcpSendAllBytes(MSock socket, const void* data, size_t dataSize) {
-    int totalSent = 0;
-    while ((size_t)totalSent < dataSize) {
-        int s = send(socket, (char *) data + totalSent, (int) (dataSize - totalSent), 0);
-        if (s == MSOCK_ERROR || s == 0) {
-            return s;
-        }
-        totalSent += s;
-    }
-    return totalSent;
+    return 1;
 }
 
 // PTP IP example packets:
@@ -213,11 +200,15 @@ static int TcpSendAllBytes(MSock socket, const void* data, size_t dataSize) {
 static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* request, u8* dataIn, size_t dataInSize,
                                         AwPtpResponseHeader* response, u8* dataOut, size_t dataOutSize,
                                         size_t* actualDataOutSize) {
+    if (self->disconnected) {
+        return (AwResult){.code=AW_RESULT_CONNECTION_CLOSED};
+    }
     if (dataInSize > (size_t)U32_MAX - 12) {
         return (AwResult){.code=AW_RESULT_PARAM_ERROR};
     }
 
     AwIpDevice* dev = (AwIpDevice*)self->device;
+    dev->streams.command.deadline = MTimerMilliseconds() + dev->timeoutMilliseconds;
     MAllocator* allocator = self->transport.allocator;
     AwResult error = {AW_RESULT_OK, PTP_OK};
 
@@ -235,7 +226,7 @@ static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* reque
     for (u32 i = 0; i < request->NumParams; ++i) {
         MMemWriteU32LE(&out, request->Params[i]);
     }
-    int s = TcpSendAllBytes(dev->dataSock, out.mem, out.size);
+    int s = AwIp_WriteAll(&dev->streams.command, out.mem, out.size);
     if (s == MSOCK_ERROR) {
         error.code = AW_RESULT_TIMEOUT;
         goto exitWithError;
@@ -259,10 +250,9 @@ static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* reque
         MMemWriteU32LE(&out, 4 + 4 + 4);
         MMemWriteU32LE(&out, PTPIP_TYPE_DATA_PACKET_END);
         MMemWriteU32LE(&out, request->TransactionId);
-        s = TcpSendAllBytes(dev->dataSock, out.mem, out.size);
-        if (s == MSOCK_ERROR) {
-            goto exitWithError;
-        } else if (s == 0) {
+        s = AwIp_WriteAll(&dev->streams.command, out.mem, out.size);
+        if (s <= 0) {
+            error.code = s == 0 ? AW_RESULT_CONNECTION_CLOSED : AW_RESULT_TIMEOUT;
             goto exitWithError;
         }
     }
@@ -270,7 +260,7 @@ static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* reque
     MMemFree(&out);
 
     // 3. Receive Response(s)
-    MMemInitAlloc(&in, allocator, 1024);
+    MMemInitAlloc(&in, allocator, 64 * 1024);
 
     MMemIO inRead = {in.mem, 0, in.capacity};
     u64 transferLen = 0;
@@ -278,7 +268,7 @@ static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* reque
     i64 dataRemaining = (i64)dataOutSize;
 
     while (TRUE) {
-        int r = TcpReadBytesIntoBuffer(dev->dataSock, &in, &inRead, 8);
+        int r = ReadBytesIntoBuffer(&dev->streams.command, &in, &inRead, 8);
         if (r == MSOCK_ERROR) {
             error.code = AW_RESULT_TIMEOUT;
             goto exitWithError;
@@ -296,7 +286,7 @@ static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* reque
         }
 
         u32 payloadLen = responseLen - 8;
-        r = TcpReadBytesIntoBuffer(dev->dataSock, &in, &inRead, payloadLen);
+        r = ReadBytesIntoBuffer(&dev->streams.command, &in, &inRead, payloadLen);
         inRead.mem = in.mem;
         if (r == MSOCK_ERROR) {
             error.code = AW_RESULT_TIMEOUT;
@@ -309,7 +299,7 @@ static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* reque
         i32 bytesReadAfterPacket = in.size - responseLen;  // could be partial PTP packet
         if (responseType == PTPIP_TYPE_CMD_RESPONSE) {
             // Read u16 OpCode and u32 transaction id
-            if (payloadLen >= 6) {
+            if (payloadLen >= 6 && payloadLen <= 6 + sizeof(response->Params)) {
                 u16 responseCode;
                 u32 transactionId;
                 MMemReadU16LE(&inRead, &responseCode);
@@ -374,7 +364,7 @@ static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* reque
 
         // Copy partial packet
         if (bytesReadAfterPacket > 0) {
-            memcpy(in.mem, (u8*)in.mem + responseLen, bytesReadAfterPacket);
+            memmove(in.mem, (u8*)in.mem + responseLen, bytesReadAfterPacket);
             in.size = bytesReadAfterPacket;
             inRead.size = 0;
         } else if (in.size == inRead.size) {
@@ -393,6 +383,17 @@ static AwResult AwDeviceIp_SendAndRecv(AwDevice* self, AwPtpRequestHeader* reque
     }
 
 exitWithError:
+    if (error.code == AW_RESULT_TIMEOUT) {
+        // A late response could be mistaken for the next command's reply.
+        // Wake any event reader, leaving socket and SSH cleanup to CloseDevice.
+        self->disconnected = TRUE;
+        shutdown(dev->streams.command.socket, 2);
+        if (dev->streams.event.socket != dev->streams.command.socket) {
+            shutdown(dev->streams.event.socket, 2);
+        }
+        AW_ERROR_F("PTP/IP command 0x%04x timed out over %s. Reopen the device to continue",
+                   (unsigned)request->OpCode, dev->streams.command.ssh ? "SSH" : "TCP");
+    }
     MMemFree(&out);
     MMemFree(&in);
     return error;
@@ -406,141 +407,126 @@ static AwResult AwDeviceIp_ReadEvents(AwDevice* self, int timeoutMilliseconds, M
     b32 gotEvent = FALSE;
 
     AwIpDevice* dev = (AwIpDevice*)self->device;
-    if (!dev || dev->eventSock == MSOCK_INVALID) {
+    if (!dev) {
         return (AwResult){.code=AW_RESULT_TRANSPORT_ERROR};
     }
-
-    // Initialize event buffer on first use
-    if (dev->eventMem.allocator == NULL) {
-        MMemInitAlloc(&dev->eventMem, self->transport.allocator, 4096);
-    } else {
-        // Ensure we have space in buffer
-        if (dev->eventMem.size + 1024 > dev->eventMem.capacity) {
-            MMemGrowBytes(&dev->eventMem, 4096);
-        }
-    }
-
-    if (dev->eventSockTimeoutMilliseconds != (u32)timeoutMilliseconds) {
-        if (timeoutMilliseconds > 0) {
-            MSockSetNonBlocking(dev->eventSock, 0);
-            MSockSetSocketTimeout(dev->eventSock, timeoutMilliseconds);
-        } else {
-            MSockSetNonBlocking(dev->eventSock, 1);
-        }
-        dev->eventSockTimeoutMilliseconds = timeoutMilliseconds;
-    }
-
-    // Parse events
-    // TODO: Capacity should be the size of the data
-    MMemIO inRead = {dev->eventMem.mem, 0, dev->eventMem.capacity};
-
-    // TODO: Start non blocking, only move to blocking if no data is found (and timeout is > 0)
-    int r = 0;
-    do {
-        r = TcpReadBytesIntoBuffer(dev->eventSock, &dev->eventMem, &inRead, 8);
-        if (r < 0) {
-            // we weren't able to read he required number of bytes (within the timeout, if any)
+    AwIpStream* event = &dev->streams.event;
+    event->deadline = timeoutMilliseconds > 0 ? MTimerMilliseconds() + timeoutMilliseconds : 0;
+    MMemIO* in = &dev->eventMem;
+    MMemIO cursor = {in->mem, 0, in->capacity};
+    u32 consumed = 0;
+    int r;
+    for (;;) {
+        // Prevent a continuous event stream from monopolizing a zero-timeout poll.
+        if (consumed >= 65536) {
+            r = -1;
             break;
         }
-
-        // Try parsing again with new data
-        if (dev->eventMem.size >= 8) {
-            u32 packetLen = 0;
-            u32 packetType = 0;
-            MMemReadU32LE(&inRead, &packetLen);
-            MMemReadU32LE(&inRead, &packetType);
-            if (packetLen > 8) {
-                r = TcpReadBytesIntoBuffer(dev->eventSock, &dev->eventMem, &inRead, packetLen-8);
-                if (r < 0) {
-                    // we weren't able to read he required number of bytes (within the timeout, if any)
-                    break;
-                }
-                if (packetType == PTPIP_TYPE_EVENT) {
-                    AwPtpEvent* outEvent = MArrayAddPtrZ(alloc, *outEvents);
-
-                    MMemIO payloadRead;
-                    MMemInitRead(&payloadRead, inRead.mem + inRead.size, packetLen - 8);
-                    u16 eventCode = 0;
-                    MMemReadU16LE(&payloadRead, &eventCode);
-                    outEvent->code = (u32)eventCode;
-                    outEvent->size = packetLen - 8;
-
-                    u32 transactionId = 0;
-                    MMemReadU32LE(&payloadRead, &transactionId);
-                    MMemReadU32LE(&payloadRead, &outEvent->param1);
-                    MMemReadU32LE(&payloadRead, &outEvent->param2);
-                    MMemReadU32LE(&payloadRead, &outEvent->param3);
-
-                    gotEvent = TRUE;
-                }
-                // Skip the rest if the packet
-                MMemReadSkipBytes(&inRead, packetLen - 8);
+        r = ReadBytesIntoBuffer(event, in, &cursor, 8);
+        if (r <= 0) {
+            break;
+        }
+        u32 length, type;
+        MMemReadU32LE(&cursor, &length);
+        MMemReadU32LE(&cursor, &type);
+        if (length < 8 || length > 65536 || (type == PTPIP_TYPE_EVENT && length < 14)) {
+            MMemReset(in);
+            return (AwResult){.code=AW_RESULT_MALFORMED_RESPONSE};
+        }
+        r = ReadBytesIntoBuffer(event, in, &cursor, length - 8);
+        if (r <= 0) {
+            break;
+        }
+        if (type == PTPIP_TYPE_EVENT) {
+            AwPtpEvent* out = MArrayAddPtrZ(alloc, *outEvents);
+            u16 code;
+            u32 transaction;
+            MMemReadU16LE(&cursor, &code);
+            MMemReadU32LE(&cursor, &transaction);
+            out->code = code;
+            out->size = length - 8;
+            if (length >= 18) {
+                MMemReadU32LE(&cursor, &out->param1);
             }
-        } else {
-            break;
+            if (length >= 22) {
+                MMemReadU32LE(&cursor, &out->param2);
+            }
+            if (length >= 26) {
+                MMemReadU32LE(&cursor, &out->param3);
+            }
+            gotEvent = TRUE;
+            event->deadline = 0;
         }
-    } while (TRUE);
-
-    // Remember remaining data packet data for next time
-    if (inRead.mem + inRead.size < dev->eventMem.mem + dev->eventMem.size) {
-        dev->eventMem.size = dev->eventMem.size - inRead.size;
-        memmove(dev->eventMem.mem, inRead.mem + inRead.size, dev->eventMem.size);
-    } else {
-        dev->eventMem.size = 0;
+        consumed += length;
+        cursor.size = consumed;
     }
-
-    if (r == MSOCK_ERROR) {
-        MSockOsError e = MSockGetLastOsError();
-        if (e.timeout && !gotEvent) {
-            return (AwResult){.code=AW_RESULT_TIMEOUT};
-        }
-    } else if (r == 0) {
-        return (AwResult){.code=AW_RESULT_CONNECTION_CLOSED};
+    // Commit only complete packets, retaining any partial header or payload.
+    in->size -= consumed;
+    memmove(in->mem, in->mem + consumed, in->size);
+    if (gotEvent) {
+        return (AwResult){.code=AW_RESULT_OK};
     }
-
-    return (AwResult){.code=AW_RESULT_OK};
+    return (AwResult){.code=r == 0 ? AW_RESULT_CONNECTION_CLOSED : AW_RESULT_TIMEOUT};
 }
 
-static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
+AwResult AwIp_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo,
+                         const AwIpParams* params, AwDevice** deviceOut) {
+    if (deviceInfo->backendType != AW_BACKEND_IP) {
+        return (AwResult){.code = AW_RESULT_PARAM_ERROR};
+    }
+    return AwDeviceList_OpenDeviceWithParams(self, deviceInfo, (void*)params, deviceOut);
+}
+
+static AwResult AwIp_OpenDevice_(AwBackend* backend, AwDeviceInfo* deviceInfo,
+                                 void* backendParams, AwDevice** deviceOut) {
+    const AwIpParams* params = backendParams;
+    AwPtpIpBackend* self = backend->self;
     AW_TRACE("AwIp_OpenDevice");
     MMemIO out = {0};
     MMemIO in = {0};
     AwResult error = {AW_RESULT_OK };
 
-    AwIpDevice dev = {};
-    dev.eventSock = MSOCK_INVALID;
-    dev.dataSock = MSockMakeTcpSocket();
-
-    MSockSetSocketTimeout(dev.dataSock, 60000);
-    MSockAddress socketAddr = {};
-    if (MSockConnectHost(dev.dataSock, MStrViewFromStr(deviceInfo->ipAddress), PTPIP_PORT, &socketAddr)
-            != MSOCK_OK) {
-        AW_ERROR_F("Unable to connect to %.*s:%d - Please set \"Network > SSH > SSH Setting\" to \"Off\"",
-            deviceInfo->ipAddress.size, deviceInfo->ipAddress.str, PTPIP_PORT);
-        error.code = AW_RESULT_PTPIP_NO_CONNECT_UNENCRYPTED;
+    b32 useSsh = params && (params->sshUsername || params->sshPassword || params->sshFingerprint || params->sshPort);
+    if (!useSsh && deviceInfo->sshRequired) {
+        return (AwResult){.code=AW_RESULT_SSH_REQUIRED};
+    }
+    const char* pairingName = params && params->pairingName ? params->pairingName : "AlphaWire";
+    u16 friendlyName[255];
+    u32 nameLen = (u32)UTF8_ConvertToUTF16(pairingName, strlen(pairingName), friendlyName, MStaticArraySize(friendlyName));
+    if (!nameLen) {
+        return (AwResult){.code=AW_RESULT_PARAM_ERROR};
+    }
+    if (!useSsh && deviceInfo->pairingRequired) {
+        AW_INFO_F("For first pairing, open the pairing menu on the camera before connecting and approve %s.", pairingName);
+    }
+    AwIpDevice dev = {0};
+    dev.timeoutMilliseconds = self->timeoutMilliseconds;
+    error.code = AwIp_OpenCommand(&dev.streams, MStrViewFromStr(deviceInfo->ipAddress), useSsh ? params : NULL,
+                                  &self->logger);
+    if (error.code != AW_RESULT_OK) {
         goto exitWithError;
     }
 
     // Init Command Request (Type 1)
-    // TODO: Allow this to set to something else (pass as backend param)
-    u8 guid[16] = {'A', 'l', 'p', 'h', 'a', 'W', 'i', 'r', 'e', ' ', 'P', 'T', 'P', ' ', 'I', 'P'};
-    const char* friendlyName = "AlphaWire";
-    u32 nameLen = MCStrLen(friendlyName);
+    u8 guid[16] = "AlphaWire PTP IP";
+    if (params && params->pairingGuid) {
+        memcpy(guid, params->pairingGuid, sizeof(guid));
+    }
     u32 initCmdPacketLen = 8 + 16 + (nameLen + 1) * 2 + 4;
-    
+
     MMemInitEmpty(&out, self->allocator);
     MMemWriteU32LE(&out, initCmdPacketLen);
     MMemWriteU32LE(&out, PTPIP_TYPE_INIT_COMMAND_REQUEST);
-    MMemWriteU8CopyN(&out, guid, 16);
+    MMemWriteU8CopyN(&out, guid, sizeof(guid));
     
     // Friendly name as UTF-16LE
     for (u32 i = 0; i < nameLen; i++) {
-        MMemWriteU16LE(&out, (u16)friendlyName[i]);
+        MMemWriteU16LE(&out, friendlyName[i]);
     }
     MMemWriteU16LE(&out, 0); // Null terminator
     MMemWriteU32LE(&out, 0x00010000); // Protocol version
     
-    int s = TcpSendAllBytes(dev.dataSock, out.mem, out.size);
+    int s = AwIp_WriteAll(&dev.streams.command, out.mem, out.size);
     if (s == MSOCK_ERROR) {
         error.code = AW_RESULT_TIMEOUT;
         goto exitWithError;
@@ -555,7 +541,7 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
     MMemIO inRead = {in.mem, 0, in.capacity};
 
     // Wait for Init Command Ack
-    int r = TcpReadBytesIntoBuffer(dev.dataSock, &in, &inRead, 8);
+    int r = ReadBytesIntoBuffer(&dev.streams.command, &in, &inRead, 8);
     if (r == MSOCK_ERROR) {
         error.code = AW_RESULT_TIMEOUT;
         goto exitWithError;
@@ -567,13 +553,13 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
     u32 responseLen, responseType;
     MMemReadU32LE(&inRead, &responseLen);
     MMemReadU32LE(&inRead, &responseType);
-    if (responseLen < 8) {
+    if (responseLen < 12 || responseLen > 65536) {
         error.code = AW_RESULT_MALFORMED_RESPONSE;
         goto exitWithError;
     }
 
     u32 payloadLen = responseLen - 8;
-    r = TcpReadBytesIntoBuffer(dev.dataSock, &in, &inRead, payloadLen);
+    r = ReadBytesIntoBuffer(&dev.streams.command, &in, &inRead, payloadLen);
     if (r == MSOCK_ERROR) {
         error.code = AW_RESULT_TIMEOUT;
         goto exitWithError;
@@ -600,17 +586,8 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
     
     MMemReadU32LE(&inRead, &dev.sessionId);
 
-    // Setup Event Socket
-    dev.eventSock = MSockMakeTcpSocket();
-    if (dev.eventSock == MSOCK_INVALID) {
-        error.code = AW_RESULT_TRANSPORT_ERROR;
-        goto exitWithError;
-    }
-
-    MSockSetSocketTimeout(dev.eventSock, 5000);
-    dev.eventSockTimeoutMilliseconds = 5000;
-    if (MSockConnectAddress(dev.eventSock, &socketAddr) == MSOCK_INVALID) {
-        error.code = AW_RESULT_TRANSPORT_ERROR;
+    error.code = AwIp_OpenEvent(&dev.streams, &self->logger);
+    if (error.code != AW_RESULT_OK) {
         goto exitWithError;
     }
 
@@ -620,7 +597,7 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
     MMemWriteU32LE(&out, PTPIP_TYPE_INIT_EVENT_REQUEST);
     MMemWriteU32LE(&out, dev.sessionId);
 
-    s = TcpSendAllBytes(dev.eventSock, out.mem, out.size);
+    s = AwIp_WriteAll(&dev.streams.event, out.mem, out.size);
     if (s == MSOCK_ERROR) {
         error.code = AW_RESULT_TIMEOUT;
         goto exitWithError;
@@ -634,7 +611,7 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
     MMemReset(&inRead);
 
     // Wait for Init Event Ack
-    r = TcpReadBytesIntoBuffer(dev.eventSock, &in, &inRead, 8);
+    r = ReadBytesIntoBuffer(&dev.streams.event, &in, &inRead, 8);
     if (r == MSOCK_ERROR) {
         error.code = AW_RESULT_TIMEOUT;
         goto exitWithError;
@@ -645,7 +622,7 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
 
     MMemReadU32LE(&inRead, &responseLen);
     MMemReadU32LE(&inRead, &responseType);
-    if (responseLen < 8) {
+    if (responseLen != 8) {
         error.code = AW_RESULT_MALFORMED_RESPONSE;
         goto exitWithError;
     }
@@ -655,13 +632,16 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
         goto exitWithError;
     }
 
-    MMemFree(&in);
-
     AwIpDevice* newDev = MMallocZ(self->allocator, sizeof(AwIpDevice));
     if (!newDev) {
         error.code = AW_RESULT_TRANSPORT_ERROR;
         goto exitWithError;
     }
+    // InitEventAck can arrive in the same read as the first event.
+    u32 remaining = in.size - 8;
+    memmove(in.mem, in.mem + 8, remaining);
+    in.size = remaining;
+    dev.eventMem = in;
     *newDev = dev;
     MArrayAdd(self->allocator, self->openDevices, newDev);
     AwDevice* device = *deviceOut;
@@ -676,14 +656,21 @@ static AwResult AwIp_OpenDevice(AwPtpIpBackend* self, AwDeviceInfo* deviceInfo, 
     device->transport.requiresSessionOpenClose = TRUE;
     device->logger = self->logger;
     device->disconnected = FALSE;
+    if (useSsh) {
+        AW_INFO("SSH command and event channels ready for PTP/IP");
+    }
     return error;
 
 exitWithError:
+    if (useSsh && (error.code == AW_RESULT_TIMEOUT || error.code == AW_RESULT_CONNECTION_CLOSED ||
+                   error.code == AW_RESULT_MALFORMED_RESPONSE)) {
+        AW_ERROR_F("PTP/IP %s initialization over SSH failed (result %d)",
+                   dev.streams.event.channel ? "event" : "command", error.code);
+    }
     MMemFree(&out);
     MMemFree(&in);
 
-    MSockClose(dev.dataSock);
-    MSockClose(dev.eventSock);
+    AwIp_CloseStreams(&dev.streams);
     return error;
 }
 
@@ -705,7 +692,7 @@ static AwResult AwIp_RefreshList(AwPtpIpBackend* self, AwDeviceInfoArray* device
         "M-SEARCH * HTTP/1.1\r\n"
         "HOST: 239.255.255.250:1900\r\n"
         "MAN: \"ssdp:discover\"\r\n"
-        "ST: ssdp:all\r\n"
+        "ST: urn:schemas-sony-com:service:DigitalImaging:1\r\n"
         "MX: 2\r\n"
         "\r\n";
 
@@ -860,64 +847,166 @@ static void AwIp_FreeSdpRecvBuf(AwPtpIpBackend* self, AwSdpRecvBuf* recvBuf) {
     MArrayRemovePtr(self->sdpRecvBuf, recvBuf);
 }
 
-static b32 AddDeviceFromDiscoveryUrl(AwPtpIpBackend *self, AwDeviceInfoArray *deviceList, MStrView url) {
-    // TODO: may want to add additional call to see if ssl is required
-    b32 foundDevice = FALSE;
-    HttpResponse resp;
-    if (Http_Get(self->allocator, url, &resp)) {
-        if (resp.statusCode == 200) {
-            MXml parser;
-            MXml_Init(&parser, resp.body);
+typedef struct {
+    MStrView name;
+    MStrView manufacturer;
+    MStrView serial;
+    MStrView macAddress;
+    MStrView descriptor;
+    b32 sshRequired;
+    b32 pairing;
+} SonyDiscovery;
 
-            MStrView currentTag = {0};
-            MStr cameraModel = {0};
-            MStr manufacturer = {0};
+static MStrView LocalName(MStrView name) {
+    i32 colon = MStrViewFindChar(name, ':');
+    return MStrViewSub(name, colon + 1, -1);
+}
 
-            MStrView cameraModelTag = MStrViewFromCStr("friendlyName");
-            MStrView manufacturerTag = MStrViewFromCStr("manufacturer");
-
-            MXmlToken token;
-            while ((token = MXml_NextToken(&parser)).type != MXmlTokenType_EOF && token.type != MXmlTokenType_ERROR) {
-                if (token.type == MXmlTokenType_TAG_START) {
-                    currentTag = token.name;
-                } else if (token.type == MXmlTokenType_TEXT) {
-                    if (MStrViewEq(&cameraModelTag, &currentTag) && MStrIsEmpty(cameraModel)) {
-                        cameraModel = MStrMakeCopyLen(self->allocator, token.value.str, token.value.size);
-                    } else if (MStrViewEq(&manufacturerTag, &currentTag) && MStrIsEmpty(manufacturer)) {
-                        manufacturer = MStrMakeCopyLen(self->allocator, token.value.str, token.value.size);
-                    }
-                } else if (token.type == MXmlTokenType_TAG_CLOSE) {
-                    currentTag = (MStrView){0};
-                }
-
-                if (!MStrIsEmpty(cameraModel) && !MStrIsEmpty(manufacturer)) {
-                    break;
-                }
+static void ParseDiscoveryXml(MStrView xml, SonyDiscovery* result, b32 serviceDocument) {
+    MXml parser;
+    MXml_Init(&parser, xml);
+    MStrView tags[64];
+    int depth = 0;
+    b32 digitalImaging = FALSE;
+    MStrView path = {0};
+    for (;;) {
+        const char* start = parser.cur;
+        MXmlToken token = MXml_NextToken(&parser);
+        if (parser.cur == start || token.type == MXmlTokenType_EOF || token.type == MXmlTokenType_ERROR) {
+            return;
+        }
+        if (token.type == MXmlTokenType_TAG_START) {
+            if (depth == 64) {
+                return;
             }
-
-            if (!MStrIsEmpty(cameraModel)) {
-                AwDeviceInfo* info = MArrayAddPtrZ(self->allocator, *deviceList);
-                info->backendType = AW_BACKEND_IP;
-                info->product = cameraModel;
-                info->manufacturer = manufacturer;
-
-                HttpUrl hurl = {};
-                Http_ParseUrl(self->allocator, url, &hurl);
-                info->ipAddress = MStrMakeCopyLen(self->allocator, hurl.host.str, hurl.host.size);
-                char locator[512];
-                int stableIdSize = snprintf(locator, sizeof(locator), "ptpip:%.*s", hurl.host.size, hurl.host.str);
-                if (stableIdSize > 0 && (size_t)stableIdSize < sizeof(locator)) {
-                    info->locator = MStrMakeCopyLen(self->allocator, locator, (u32)stableIdSize);
+            tags[depth++] = LocalName(token.name);
+            if (MStrViewEqIgnoreCaseC(tags[depth - 1], "service")) {
+                digitalImaging = FALSE;
+                path = (MStrView){0};
+            }
+        } else if (token.type == MXmlTokenType_TAG_CLOSE || token.type == MXmlTokenType_TAG_SELF_CLOSE) {
+            if (!depth) {
+                return;
+            }
+            if (MStrViewEqIgnoreCaseC(tags[--depth], "service") && digitalImaging && path.size) {
+                result->descriptor = path;
+            }
+        } else if (token.type == MXmlTokenType_TEXT && depth >= 2) {
+            MStrView value = MStrViewTrimAnyWhitespace(token.value);
+            MStrView tag = tags[depth - 1];
+            MStrView parent = tags[depth - 2];
+            if (serviceDocument) {
+                if (MStrViewEqIgnoreCaseC(parent, "X_DeviceInfo") && MStrViewEqIgnoreCaseC(tag, "X_SerialVersion")) {
+                    result->serial = value;
+                } else if (depth >= 3 && MStrViewEqIgnoreCaseC(tags[depth - 3], "X_DigitalImagingDeviceInfo") &&
+                           MStrViewEqIgnoreCaseC(parent, "X_DeviceInfo") && MStrViewEqIgnoreCaseC(tag, "X_MacAddress") &&
+                           value.size) {
+                    result->macAddress = value;
+                } else if (MStrViewEqIgnoreCaseC(parent, "X_ConnectionInfo") && MStrViewEqIgnoreCaseC(tag, "X_SSH_Support")) {
+                    result->sshRequired |= MStrViewEqIgnoreCaseC(value, "Enable");
+                } else if (MStrViewEqIgnoreCaseC(parent, "X_PTP_Information") &&
+                           MStrViewEqIgnoreCaseC(tag, "X_PTP_PairingNecessity")) {
+                    result->pairing |= MStrViewEqIgnoreCaseC(value, "Enable") || MStrViewEqIgnoreCaseC(value, "Necessary");
                 }
-                Http_FreeUrl(self->allocator, &hurl);
-                foundDevice = TRUE;
-            } else {
-                MStrFree(self->allocator, manufacturer);
+            } else if (MStrViewEqIgnoreCaseC(parent, "service")) {
+                if (MStrViewEqIgnoreCaseC(tag, "serviceType")) {
+                    digitalImaging = MStrViewFindIgnoreCaseC(value, "urn:schemas-sony-com:service:DigitalImaging:") == 0;
+                } else if (MStrViewEqIgnoreCaseC(tag, "SCPDURL")) {
+                    path = value;
+                }
+            } else if (MStrViewEqIgnoreCaseC(tag, "friendlyName") && !result->name.size) {
+                result->name = value;
+            } else if (MStrViewEqIgnoreCaseC(tag, "manufacturer") && !result->manufacturer.size) {
+                result->manufacturer = value;
+            } else if (MStrViewEqIgnoreCaseC(parent, "device") && MStrViewEqIgnoreCaseC(tag, "UDN") &&
+                       value.size == 5 + 36 && MStrViewFindIgnoreCaseC(value, "uuid:") == 0) {
+                result->macAddress = MStrViewSub(value, value.size - 12, 12);
             }
         }
-        Http_FreeResponse(self->allocator, &resp);
     }
-    return foundDevice;
+}
+
+static void ReadService(MAllocator* allocator, HttpUrl base, MStrView path, AwDeviceInfo* info) {
+    if (!path.size || MStrViewFindChar(path, '\r') >= 0 || MStrViewFindChar(path, '\n') >= 0) {
+        return;
+    }
+    char url[2048];
+    if (MStrViewFindC(path, "://") >= 0) {
+        HttpUrl absolute;
+        if (!Http_ParseUrl(allocator, path, &absolute) || !MStrViewEqIgnoreCaseC(absolute.scheme, "http") ||
+            !MStrViewEq(&absolute.host, &base.host)) {
+            return;
+        }
+    } else {
+        u32 dir = 0;
+        if (*path.str != '/') {
+            while (dir < base.path.size && base.path.str[dir] != '?' && base.path.str[dir] != '#') {
+                ++dir;
+            }
+            while (dir && base.path.str[dir - 1] != '/') {
+                --dir;
+            }
+        }
+        int n = snprintf(url, sizeof(url), "http://%.*s:%d%.*s%.*s", base.host.size, base.host.str,
+                         base.port, dir, base.path.str, path.size, path.str);
+        if (n <= 0 || (size_t)n >= sizeof(url)) {
+            return;
+        }
+        path = MStrViewMakeP(url, (u32)n);
+    }
+    HttpResponse response;
+    if (Http_Get(allocator, path, &response)) {
+        if (response.statusCode == 200) {
+            SonyDiscovery service = {0};
+            ParseDiscoveryXml(response.body, &service, TRUE);
+            info->serial = MStrMakeCopyLen(allocator, service.serial.str, service.serial.size);
+            if (service.macAddress.size) {
+                info->macAddress = MStrMakeCopyLen(allocator, service.macAddress.str, service.macAddress.size);
+            }
+            info->sshRequired = service.sshRequired;
+            info->pairingRequired = !service.sshRequired && service.pairing;
+        }
+        Http_FreeResponse(allocator, &response);
+    }
+}
+
+static b32 AddDeviceFromDiscoveryUrl(AwPtpIpBackend* self, AwDeviceInfoArray* deviceList, MStrView url) {
+    MAllocator* allocator = self->allocator;
+    HttpUrl base;
+    if (!Http_ParseUrl(allocator, url, &base) || !MStrViewEqIgnoreCaseC(base.scheme, "http") ||
+        !base.host.size || base.host.size > 255) {
+        return FALSE;
+    }
+    MArrayEachPtr(*deviceList, it) {
+        MStrView existing = MStrViewFromStr(it.p->ipAddress);
+        if (it.p->backendType == AW_BACKEND_IP && MStrViewEq(&existing, &base.host)) {
+            return FALSE;
+        }
+    }
+    HttpResponse response;
+    if (!Http_Get(allocator, url, &response)) {
+        return FALSE;
+    }
+    SonyDiscovery result = {0};
+    if (response.statusCode == 200) {
+        ParseDiscoveryXml(response.body, &result, FALSE);
+    }
+    if (result.name.size) {
+        AwDeviceInfo* info = MArrayAddPtrZ(allocator, *deviceList);
+        info->backendType = AW_BACKEND_IP;
+        info->product = MStrMakeCopyLen(allocator, result.name.str, result.name.size);
+        info->manufacturer = MStrMakeCopyLen(allocator, result.manufacturer.str, result.manufacturer.size);
+        info->ipAddress = MStrMakeCopyLen(allocator, base.host.str, base.host.size);
+        ReadService(allocator, base, result.descriptor, info);
+        if (MStrIsEmpty(info->macAddress)) {
+            info->macAddress = MStrMakeCopyLen(allocator, result.macAddress.str, result.macAddress.size);
+        }
+        char locator[512];
+        int n = snprintf(locator, sizeof(locator), "ptpip:%.*s", base.host.size, base.host.str);
+        info->locator = MStrMakeCopyLen(allocator, locator, (u32)n);
+    }
+    Http_FreeResponse(allocator, &response);
+    return result.name.size != 0;
 }
 
 static b32 AwIp_PollListUpdates(AwPtpIpBackend* self, AwDeviceInfoArray* deviceList) {
@@ -1015,11 +1104,6 @@ static AwResult AwIp_ReleaseList_(AwBackend* backend) {
     return AwIp_ReleaseList(self);
 }
 
-static AwResult AwIp_OpenDevice_(AwBackend* backend, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
-    AwPtpIpBackend* self = backend->self;
-    return AwIp_OpenDevice(self, deviceInfo, deviceOut);
-}
-
 static AwResult AwIp_CloseDevice_(AwBackend* backend, AwDevice* device) {
     AwPtpIpBackend* self = backend->self;
     return AwIp_CloseDevice(self, device);
@@ -1028,8 +1112,8 @@ static AwResult AwIp_CloseDevice_(AwBackend* backend, AwDevice* device) {
 AwResult AwIpDeviceList_OpenBackend(AwBackend* backend, int timeoutMilliseconds) {
     AW_LOG_TRACE(&backend->logger, "AwIpDeviceList_OpenBackend");
 
-    if (timeoutMilliseconds == 0) {
-        timeoutMilliseconds = USB_TIMEOUT_DEFAULT_MILLISECONDS;
+    if (timeoutMilliseconds <= 0) {
+        timeoutMilliseconds = 60000;
     }
 
     AwPtpIpBackend* self = MMallocZ(backend->allocator, sizeof(AwPtpIpBackend));
@@ -1043,6 +1127,7 @@ AwResult AwIpDeviceList_OpenBackend(AwBackend* backend, int timeoutMilliseconds)
     backend->openDevice = AwIp_OpenDevice_;
     backend->closeDevice = AwIp_CloseDevice_;
     backend->type = AW_BACKEND_IP;
+    self->discoverySock = MSOCK_INVALID;
     self->timeoutMilliseconds = timeoutMilliseconds;
     self->logger = backend->logger;
     self->allocator = backend->allocator;

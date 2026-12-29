@@ -1716,12 +1716,14 @@ static void ShowDeviceListWindow(AppContext& c) {
     ImGui::SetNextWindowSize(ImVec2(910, 150), ImGuiCond_FirstUseEver);
     ImGui::Begin("Device List");
 
-    if (AwDeviceList_IsRefreshingList(&c.deviceList)) {
+    bool requestConnect = false;
+    bool prompting = ImGui::IsPopupOpen("Camera access");
+    if (!prompting && AwDeviceList_IsRefreshingList(&c.deviceList)) {
         if (AwDeviceList_PollUpdates(&c.deviceList)) {
             c.selectedDeviceIndex = SIZE_MAX;
         }
     }
-    if (AwDeviceList_NeedsRefresh(&c.deviceList)) {
+    if (!prompting && AwDeviceList_NeedsRefresh(&c.deviceList)) {
         c.RefreshDevices();
     }
     if (c.device && c.device->disconnected) {
@@ -1732,7 +1734,7 @@ static void ShowDeviceListWindow(AppContext& c) {
     }
     ImGui::SameLine();
     if (ImGui::Button("Connect")) {
-        c.Connect();
+        requestConnect = true;
     }
     ImGui::SameLine();
     if (ImGui::Button("Disconnect")) {
@@ -1763,13 +1765,14 @@ static void ShowDeviceListWindow(AppContext& c) {
                                  ImGuiTableFlags_Borders | ImGuiTableFlags_Resizable |
                                  ImGuiTableFlags_Reorderable | ImGuiTableFlags_Hideable;
 
-    if (ImGui::BeginTable("Devices", 7, tableFlags)) {
+    if (ImGui::BeginTable("Devices", 8, tableFlags)) {
         ImGui::TableSetupColumn("Product", ImGuiTableColumnFlags_WidthFixed, 200.0);
         ImGui::TableSetupColumn("Manufacturer", ImGuiTableColumnFlags_WidthFixed, 300);
         ImGui::TableSetupColumn("Serial", ImGuiTableColumnFlags_WidthFixed, 300);
         ImGui::TableSetupColumn("USB Id", ImGuiTableColumnFlags_WidthFixed, 100);
         ImGui::TableSetupColumn("USB Version", ImGuiTableColumnFlags_WidthFixed, 100);
         ImGui::TableSetupColumn("IP Address", ImGuiTableColumnFlags_WidthFixed, 100);
+        ImGui::TableSetupColumn("MAC Address", ImGuiTableColumnFlags_WidthFixed, 140);
         ImGui::TableSetupColumn("Backend", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
 
@@ -1788,7 +1791,7 @@ static void ShowDeviceListWindow(AppContext& c) {
                 c.selectedDeviceIndex = it.i;
             }
             if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                c.Connect();
+                requestConnect = true;
             }
 
             ImGui::SameLine();
@@ -1798,7 +1801,9 @@ static void ShowDeviceListWindow(AppContext& c) {
             ImGui::TextUnformatted(deviceInfo->manufacturer.str, MStrEnd(deviceInfo->manufacturer));
 
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(deviceInfo->serial.str, MStrEnd(deviceInfo->serial));
+            if (!MStrIsEmpty(deviceInfo->serial)) {
+                ImGui::TextUnformatted(deviceInfo->serial.str, MStrEnd(deviceInfo->serial));
+            }
 
             ImGui::TableNextColumn();
             if (deviceInfo->usbVID || deviceInfo->usbPID) {
@@ -1817,6 +1822,11 @@ static void ShowDeviceListWindow(AppContext& c) {
             }
 
             ImGui::TableNextColumn();
+            if (!MStrIsEmpty(deviceInfo->macAddress)) {
+                ImGui::TextUnformatted(deviceInfo->macAddress.str, MStrEnd(deviceInfo->macAddress));
+            }
+
+            ImGui::TableNextColumn();
             ImGui::TextUnformatted(AwBackend_GetTypeAsStr(deviceInfo->backendType));
 
             ImGui::PopID();
@@ -1825,6 +1835,34 @@ static void ShowDeviceListWindow(AppContext& c) {
         ImGui::EndTable();
     }
 
+    if (c.selectedDeviceIndex < MArraySize(c.deviceList.devices)) {
+        const auto& info = c.deviceList.devices.data[c.selectedDeviceIndex];
+        if (requestConnect) {
+            if (info.sshRequired || info.pairingRequired) {
+                bool savedLogin = c.login.Begin(info);
+                if (savedLogin) {
+                    c.Connect(&c.login);
+                }
+                if (!savedLogin || !c.connected) {
+                    ImGui::OpenPopup("Camera access");
+                }
+            } else {
+                c.Connect();
+            }
+        }
+        if (c.login.saveFailed) {
+            ImGui::TextUnformatted("Could not write the camera login file.");
+        }
+        if (ImGui::BeginPopupModal("Camera access", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            if (c.login.Draw(info)) {
+                c.Connect(&c.login);
+                if (c.connected) {
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::EndPopup();
+        }
+    }
     ImGui::End();
 }
 

@@ -38,6 +38,7 @@ set(PTP_IP_FILES
     src/mlib/msock.h
     src/mlib/mxml.c
     src/mlib/mxml.h
+    src/aw/platform/ip/ip-stream.c
     src/aw/platform/ip/http-client.c
     src/aw/platform/ip/http-client.h
     src/aw/platform/ip/aw-backend-ip.c
@@ -144,6 +145,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(alphawire PRIVATE M_PTHREADS)
 endif()
 
+include(FetchContent)
+option(AW_ENABLE_SSH "Build SSH forwarding with static libssh2 and mbedTLS" OFF)
+if(AW_ENABLE_SSH)
+    include(cmake/ssh.cmake)
+    aw_enable_ssh()
+    if(WIN32)
+        target_link_libraries(alphawire PRIVATE bcrypt)
+    endif()
+endif()
+
 target_link_libraries(alphawire PUBLIC ${ALPHAWIRE_LIBS})
 
 ##########################################
@@ -167,6 +178,7 @@ add_library(alphawire_ui_common STATIC
     src/mlib/utf8.c
     src/mlib/utf8.h
     src/ui/ui-context.h
+    src/ui/ui-credentials.cpp
     src/ui/ui-live-view.cpp
     src/ui/ui-live-view.h
     src/ui/ui-main.cpp
@@ -178,7 +190,6 @@ target_include_directories(alphawire_ui_common PUBLIC src src/imgui)
 target_compile_features(alphawire_ui_common PUBLIC cxx_std_17)
 
 # Function for fetching external git project
-include(FetchContent)
 function(include_dependency libName gitURL gitTag)
     # setup the declare
     FetchContent_Declare(${libName}
@@ -245,9 +256,8 @@ target_link_libraries(alphawire_ui_common PUBLIC ${ALPHAWIREUI_LIBS})
 add_executable(alphawireui src/ui/ui-ptp-debug.cpp src/ui/ui-ptp-debug.h)
 add_executable(awiremulti src/ui/ui-multicam.cpp)
 find_package(Threads REQUIRED)
-target_link_libraries(awiremulti PRIVATE Threads::Threads)
 foreach(ui_target alphawireui awiremulti)
-    target_link_libraries(${ui_target} PRIVATE alphawire_ui_common)
+    target_link_libraries(${ui_target} PRIVATE alphawire_ui_common Threads::Threads)
     if(WIN32)
         # Copy SDL binary to runtime directory
         add_custom_command(

@@ -635,7 +635,8 @@ static AwResult AwLibusbDeviceList_ReleaseList_(AwBackend* backend) {
     return AwLibusbDeviceList_ReleaseList(self);
 }
 
-static AwResult AwLibusbDeviceList_OpenDevice_(AwBackend* backend, AwDeviceInfo* deviceInfo, AwDevice** deviceOut) {
+static AwResult AwLibusbDeviceList_OpenDevice_(AwBackend* backend, AwDeviceInfo* deviceInfo, void* backendParams, AwDevice** deviceOut) {
+    (void)backendParams;
     AwLibusbDeviceList* self = backend->self;
     return AwLibusbDeviceList_OpenDevice(self, deviceInfo, deviceOut);
 }

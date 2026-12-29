@@ -1,6 +1,6 @@
 from .main import (
     # device list
-    AwDeviceInfo, AwDevice, AwDeviceList,
+    AwDeviceInfo, AwDevice, AwDeviceList, AwFeature,
     # Error codes
     AwResult, AwResultCode,
     # Control

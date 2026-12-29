@@ -162,7 +162,7 @@ def get_pkg_config_flags(package: str):
         return None, None
 
 
-def setup(debug: bool=False):
+def setup(debug=False, ssh=False, wheel_data=None):
     ffi_builder = cffi.FFI()
 
     # src/ is in the parent directory when building from within pyawire/ and in the current directory when building from
@@ -230,12 +230,24 @@ typedef struct {
     MStr product;
     MStr serial;
     MStr ipAddress;
+    MStr macAddress;
     u16 usbVID;
     u16 usbPID;
     u16 usbVersion;
     MStr locator;
     u32 backendId;
+    b32 sshRequired;
+    b32 pairingRequired;
 } AwDeviceInfo;
+
+typedef struct {
+    const char* sshUsername;
+    const char* sshPassword;
+    const char* sshFingerprint;
+    u16 sshPort;
+    const u8* pairingGuid;
+    const char* pairingName;
+} AwIpParams;
 
 typedef struct AwBackend AwBackend;
 
@@ -269,10 +281,17 @@ typedef enum {
     AW_RESULT_CONNECTION_CLOSED = 3,
     AW_RESULT_MALFORMED_RESPONSE = 4,
     AW_RESULT_TRANSPORT_ERROR = 5,
-    AW_RESULT_PTP_FAILURE = 6,
-    AW_RESULT_PARAM_ERROR = 7,
-    AW_RESULT_NOT_SUPPORTED = 8,
-    AW_RESULT_DEVICE_INFO_FAILURE = 9,
+    AW_RESULT_PTPIP_NO_CONNECT_UNENCRYPTED = 6,
+    AW_RESULT_PTP_FAILURE = 7,
+    AW_RESULT_PARAM_ERROR = 8,
+    AW_RESULT_NOT_SUPPORTED = 9,
+    AW_RESULT_DEVICE_INFO_FAILURE = 10,
+    AW_RESULT_BACKEND_NOT_FOUND = 11,
+    AW_RESULT_SSH_REQUIRED = 12,
+    AW_RESULT_SSH_CONNECT_FAILED = 13,
+    AW_RESULT_SSH_HOST_KEY_FAILED = 14,
+    AW_RESULT_SSH_LOGIN_FAILED = 15,
+    AW_RESULT_SSH_FORWARD_FAILED = 16,
 } AwResultCode;
 
 typedef struct {
@@ -282,6 +301,16 @@ typedef struct {
 
 void Aw_InitDefaultAllocator(MAllocator* allocator);
 
+typedef enum {
+    AW_FEATURE_BACKEND_WIA = ...,
+    AW_FEATURE_BACKEND_LIBUSBK = ...,
+    AW_FEATURE_BACKEND_IOKIT = ...,
+    AW_FEATURE_BACKEND_LIBUSB = ...,
+    AW_FEATURE_BACKEND_IP = ...,
+    AW_FEATURE_SSH = ...,
+} AwFeature;
+
+b32 AwHasFeature(u32 flags);
 b32 AwDeviceList_Open(AwDeviceList* self, MAllocator* allocator);
 b32 AwDeviceList_Close(AwDeviceList* self);
 b32 AwDeviceList_RefreshList(AwDeviceList* self);
@@ -290,6 +319,7 @@ b32 AwDeviceList_IsRefreshingList(AwDeviceList* self);
 b32 AwDeviceList_PollUpdates(AwDeviceList* self);
 size_t AwDeviceList_NumDevices(AwDeviceList* self);
 AwResult AwDeviceList_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, AwDevice** deviceOut);
+AwResult AwIp_OpenDevice(AwDeviceList* self, AwDeviceInfo* deviceInfo, const AwIpParams* settings, AwDevice** deviceOut);
 AwResult AwDeviceList_CloseDevice(AwDeviceList* self, AwDevice* device);
 
 typedef enum {
@@ -560,6 +590,7 @@ void Aw_PtpEventArrayFree(MAllocator* allocator, AwPtpEventArray* array);
     ip_sources = [
         "src/mlib/msock.c",
         "src/mlib/mxml.c",
+        "src/aw/platform/ip/ip-stream.c",
         "src/aw/platform/ip/http-client.c",
         "src/aw/platform/ip/aw-backend-ip.c",
     ]
@@ -613,6 +644,16 @@ void Aw_PtpEventArrayFree(MAllocator* allocator, AwPtpEventArray* array);
         include_dirs.append(os.path.normpath(root_path("libs/libusbk")))
         extra_link_args = ['ws2_32.lib', 'Iphlpapi.lib', 'dbghelp.lib',
                            'ole32.lib', 'wiaguid.lib', 'shell32.lib', 'Oleaut32.lib']
+
+    archives = []
+    if ssh:
+        from build_ssh import build_ssh
+        headers, archives = build_ssh(project_root(), wheel_data)
+        platform_defines.append(("AW_ENABLE_SSH", None))
+        include_dirs.extend(headers)
+        extra_link_args.extend(archives)
+        if sys.platform == "win32":
+            extra_link_args.append("bcrypt.lib")
 
     # Add project root to include dirs as well to handle different include styles
     include_dirs.append(os.path.normpath(project_root()))
@@ -671,18 +712,18 @@ void Aw_PtpEventArrayFree(MAllocator* allocator, AwPtpEventArray* array);
         py_limited_api=True,
     )
 
-    return ffi_builder, all_sources
+    return ffi_builder, all_sources + archives
 
 def main(build_args):
-    ffi_builder, all_sources = setup(debug=build_args.debug)
+    ffi_builder, watch_files = setup(debug=build_args.debug, ssh=build_args.ssh)
 
     output_dir = os.path.join(get_script_dir(), "awire")
     build_flags_file = os.path.join(output_dir, "_build_flags.txt")
 
+    flags = f"debug={build_args.debug}\nssh={build_args.ssh}"
+    if build_args.ssh:
+        flags += "\n" + "\n".join(path for path in watch_files if path.endswith((".a", ".lib")))
     if build_args.only_if_changed:
-        # Check if any source or header files have changed
-        watch_files = all_sources[:]
-        # Add this build script itself
         watch_files.append(__file__)
         # Add headers from src/ directory
         for r, d, f in os.walk(root_path("src")):
@@ -700,8 +741,7 @@ def main(build_args):
             try:
                 with open(build_flags_file, "r") as f:
                     content = f.read().strip()
-                    last_debug = (content == "debug=True")
-                    build_flags_changed = (last_debug != build_args.debug)
+                    build_flags_changed = content != flags.strip()
             except OSError:
                 pass
 
@@ -726,14 +766,18 @@ def main(build_args):
     # Write build flags
     try:
         with open(build_flags_file, "w") as f:
-            f.write(f"debug={build_args.debug}")
+            f.write(flags)
     except OSError:
         pass
     print(f"Built alphawire extension")
 
 
 if __name__ == "__main__":
+    from build_ssh import ssh_enabled
+
     parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--ssh", action="store_true", default=ssh_enabled(),
+                        help="Download and build static libssh2 and mbedTLS for SSH forwarding.")
     parser.add_argument("--debug", "-d", action="store_true",
                         help="Build the C extension with debug symbols and no optimization.")
     parser.add_argument("--only-if-changed", "-i", action="store_true",

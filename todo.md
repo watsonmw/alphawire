@@ -28,7 +28,6 @@ Backends
 
 - IP: Don't copy packet buffer so much
 - IP: Connect via IP only?
-- IP: Connect with password (TLS)
 
 Python Bindings
 ===
@@ -40,4 +39,12 @@ Documentation
 ===
 
 - Settings needed to connect to camera.
-- PTPIP setup (pairing and disabling encryption)
+- PTP/IP setup (pairing and Access Authentication)
+
+
+SSH
+===
+
+- Check other cameras
+- OpenSSL on Linux for speed? Native build for windows / osx 
+ 

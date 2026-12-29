@@ -12,11 +12,11 @@ Packages:
 
     libalphawire - static or shared object library (for use in your program / or just include source files and build yourself)
     alphawireui  - Single camera UI - Live view / camera controls / PTP inspection 
-    awiremulti   - Muli-camera UI - Tiled live view and shared controls for multiple cameras
+    awiremulti   - Multi-camera UI - Tiled live view and shared controls for multiple cameras
     awire        - Python bindings for alphawire (directly builds alphawire sources into the python bindings)
 
 
-CMake and Meson build libalphawire and the UI examples.
+CMake and Meson build libalphawire and both [desktop apps](docs/apps.md).
 
 awire is built using the Python build module, see [README.md](pyawire/README.md).
 

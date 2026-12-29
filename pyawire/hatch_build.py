@@ -3,15 +3,21 @@ import os
 import sys
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
+sys.path.insert(0, os.path.dirname(__file__))
+from build_ssh import ssh_enabled
+
+
 class CustomBuildHook(BuildHookInterface):
+    def dependencies(self):
+        if self.target_name == 'wheel' and ssh_enabled():
+            return ["cmake>=3.16,<4"]
+        return []
+
     def initialize(self, version, build_data):
-        # root to python path so wo we can import build_extension
-        sys.path.insert(0, self.root)
         import build_extension
 
-        ffi_builder, all_sources = build_extension.setup()
-
         if self.target_name == 'wheel':
+            ffi_builder, _ = build_extension.setup(ssh=ssh_enabled(), wheel_data=build_data)
             ffi_builder.compile(verbose=1, tmpdir=self.root)
 
             for ext in glob.glob(os.path.join(self.root, 'awire', '_binding*')):
@@ -40,4 +46,5 @@ class CustomBuildHook(BuildHookInterface):
             build_data['tag'] = f'{python_tag}-{abi_tag}-{platform_tag}'
 
         else:
+            ffi_builder, _ = build_extension.setup()
             ffi_builder.emit_c_code('awire/_binding.c')

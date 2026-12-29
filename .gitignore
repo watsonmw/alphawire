@@ -1,3 +1,9 @@
 .idea
 .venv
 cmake-build-debug/
+
+/subprojects/packagecache/
+/subprojects/mbedtls-*/
+/subprojects/libssh2-*/
+/pyawire/build/
+/subprojects/.wraplock

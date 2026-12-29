@@ -38,6 +38,8 @@ jobs:
         env:
           CIBW_ARCHS_LINUX: x86_64 aarch64
           CIBW_ARCHS_MACOS: x86_64 arm64
+          CIBW_ENVIRONMENT: "AW_ENABLE_SSH=1"
+          CIBW_TEST_COMMAND: 'python -c "from awire import AwDeviceList, AwFeature; assert AwDeviceList.has_feature(AwFeature.SSH)"'
 
       - name: Validate wheel tags
         run: |

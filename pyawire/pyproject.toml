@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.8.0", "cffi>=1.15.0", "setuptools>=61.0"]
+requires = ["hatchling>=1.22.3", "cffi>=1.15.0", "setuptools>=61.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -37,6 +37,7 @@ packages = ["awire"]
 exclude = [
     "awire/_binding.c",
     "awire/_binding.o",
+    "awire/_build_flags.txt",
     "awire/libusbK.dll",
     "awire/licenses/libusbK-LICENSE.txt",
 ]
@@ -62,7 +63,12 @@ manylinux-aarch64-image = "manylinux2014"
 archs = ["x86_64", "arm64"]
 #before-all = "brew install libusb"
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/build", "/dist", "*.o", "*.obj", "/awire/_binding*.so", "/awire/_binding*.pyd", "/awire/_build_flags.txt"]
+
 [tool.hatch.build.targets.sdist.force-include]
+"../subprojects/libssh2.wrap" = "subprojects/libssh2.wrap"
+"../subprojects/mbedtls.wrap" = "subprojects/mbedtls.wrap"
 "../libs" = "libs"
 "../src/aw" = "src/aw"
 "../src/mlib" = "src/mlib"
