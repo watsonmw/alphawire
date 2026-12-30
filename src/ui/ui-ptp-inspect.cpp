@@ -6,7 +6,7 @@
 #include "imgui/imgui.h"
 #include "imgui/imgui_internal.h"
 
-#include "ui/ui-ptp-debug.h"
+#include "ui/ui-ptp-inspect.h"
 #include "ui/ui-main.h"
 #include "ui/ui-live-view.h"
 
@@ -1891,7 +1891,7 @@ void UiPtpShow(AppContext& c) {
     }
 }
 
-struct DebugUi : UiApplication {
+struct InspectUi : UiApplication {
     AppContext context;
 
     void Init(MAllocator* allocator, MAllocator* frameAllocator) override {
@@ -1915,6 +1915,6 @@ struct DebugUi : UiApplication {
 };
 
 int main() {
-    DebugUi app;
-    return UiRun("AlphaWire Debug", app);
+    InspectUi app;
+    return UiRun("AlphaWire Inspect", app);
 }

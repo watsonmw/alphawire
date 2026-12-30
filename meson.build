@@ -195,7 +195,7 @@ ui_common = static_library('alphawire_ui_common',
   cpp_args : ui_args,
 )
 
-foreach name, source : {'alphawireui': 'src/ui/ui-ptp-debug.cpp', 'awiremulti': 'src/ui/ui-multicam.cpp'}
+foreach name, source : {'awireinspect': 'src/ui/ui-ptp-inspect.cpp', 'awiremulti': 'src/ui/ui-multicam.cpp'}
   executable(name, source,
     link_with : ui_common,
     include_directories : ui_inc,

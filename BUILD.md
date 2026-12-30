@@ -11,8 +11,8 @@ the UI.
 Packages:
 
     libalphawire - static or shared object library (for use in your program / or just include source files and build yourself)
-    alphawireui  - Single camera UI - Live view / camera controls / PTP inspection 
-    awiremulti   - Multi-camera UI - Tiled live view and shared controls for multiple cameras
+    awireinspect - Single-threaded camera UI - Live view / camera controls / PTP inspection
+    awiremulti   - Multithreaded multi-camera UI - Tiled live view and shared controls for multiple cameras
     awire        - Python bindings for alphawire (directly builds alphawire sources into the python bindings)
 
 

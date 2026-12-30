@@ -213,10 +213,10 @@ endif()
 # Configure SDL
 target_include_directories(alphawire_ui_common PUBLIC ${SDL3_INCLUDE_DIRS})
 target_compile_definitions(alphawire_ui_common PUBLIC SDL_MAIN_USE_CALLBACKS)
-list(APPEND ALPHAWIREUI_LIBS SDL3::SDL3)
+list(APPEND AW_UI_LIBS SDL3::SDL3)
 
 # Link alphawire lib to ui
-list(APPEND ALPHAWIREUI_LIBS alphawire)
+list(APPEND AW_UI_LIBS alphawire)
 target_compile_definitions(alphawire_ui_common PUBLIC ALPHAWIRE_IMPORTING_SHARED_LIB)
 
 if(APPLE)
@@ -224,7 +224,7 @@ if(APPLE)
     find_package(OpenGL REQUIRED)
     find_library(COCOA_LIBRARY Cocoa REQUIRED)
     find_library(IOKIT_LIBRARY IOKit REQUIRED)
-    list(APPEND ALPHAWIREUI_LIBS ${COCOA_LIBRARY} ${OPENGL_LIBRARIES} ${IOKIT_LIBRARY})
+    list(APPEND AW_UI_LIBS ${COCOA_LIBRARY} ${OPENGL_LIBRARIES} ${IOKIT_LIBRARY})
 endif()
 
 # MinGW and Visual Studio compiles on Windows
@@ -236,27 +236,27 @@ if(WIN32)
     # MinGW specific
     if (MINGW)
         target_compile_options(alphawire_ui_common PUBLIC -ggdb -Wall -mconsole)
-        list(APPEND ALPHAWIREUI_LIBS mingw32 -static-libgcc -static-libstdc++)
+        list(APPEND AW_UI_LIBS mingw32 -static-libgcc -static-libstdc++)
     else()
         target_link_options(alphawire_ui_common PUBLIC /SUBSYSTEM:CONSOLE)
     endif()
 
     # ImGUI
-    list(APPEND ALPHAWIREUI_LIBS opengl32)
+    list(APPEND AW_UI_LIBS opengl32)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(alphawire_ui_common PUBLIC M_PTHREADS)
     find_package(OpenGL REQUIRED)
-    list(APPEND ALPHAWIREUI_LIBS OpenGL::GL)
+    list(APPEND AW_UI_LIBS OpenGL::GL)
 endif()
 
-target_link_libraries(alphawire_ui_common PUBLIC ${ALPHAWIREUI_LIBS})
+target_link_libraries(alphawire_ui_common PUBLIC ${AW_UI_LIBS})
 
-add_executable(alphawireui src/ui/ui-ptp-debug.cpp src/ui/ui-ptp-debug.h)
+add_executable(awireinspect src/ui/ui-ptp-inspect.cpp src/ui/ui-ptp-inspect.h)
 add_executable(awiremulti src/ui/ui-multicam.cpp)
 find_package(Threads REQUIRED)
-foreach(ui_target alphawireui awiremulti)
+foreach(ui_target awireinspect awiremulti)
     target_link_libraries(${ui_target} PRIVATE alphawire_ui_common Threads::Threads)
     if(WIN32)
         # Copy SDL binary to runtime directory

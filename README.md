@@ -6,7 +6,7 @@ support.
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 <p align="center">
-  <img src="docs/alphawireui.png" alt="AlphaWire UI" width="800">
+  <img src="docs/awireinspect.png" alt="AlphaWire Inspect" width="800">
 </p>
 
 ## Overview
@@ -38,10 +38,10 @@ Build Systems:
 
 | App | Use it to |
 | --- | --- |
-| `alphawireui` | Control one camera, monitor live view, inspect PTP properties and events, and troubleshoot connections. |
 | `awiremulti` | Preview multiple cameras in a grid, trigger their shutters together, and group downloads by capture. |
+| `awireinspect` | Control one camera, inspect PTP properties and events, and troubleshoot PTP controls and connections. |
 
-See the [desktop app guide](docs/apps.md) for build commands, camera setup and file locations.
+See the [desktop app guide](docs/desktop-apps.md) for build commands, camera setup and file locations.
 
 ## Library Features
 

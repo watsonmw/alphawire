@@ -11,7 +11,7 @@ on:
 
 jobs:
   build:
-    name: Build AlphaWire Debug and Multicam with Meson
+    name: Build awireinspect and awiremulti with Meson
     runs-on: windows-latest
 
     steps:
@@ -32,17 +32,17 @@ jobs:
         shell: msys2 {0}
         run: |
           meson setup builddir --buildtype=release --default-library=static --wrap-mode=forcefallback
-          meson compile -C builddir alphawireui awiremulti
+          meson compile -C builddir awireinspect awiremulti
 
       - name: Prepare build artifact
         shell: msys2 {0}
         run: |
           mkdir -p dist
-          cp builddir/alphawireui.exe builddir/awiremulti.exe dist/
+          cp builddir/awireinspect.exe builddir/awiremulti.exe dist/
           cp libs/libusbk/amd64/libusbK.dll dist/
-          cp docs/windows-apps.md dist/README.md
+          cp docs/desktop-apps.md dist/README.md
 
       - uses: actions/upload-artifact@v4
         with:
-          name: alphawireui-windows-mingw64
+          name: awireinspect-windows-mingw64
           path: dist/

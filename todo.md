@@ -26,12 +26,14 @@ API
 Backends
 ===
 
+- Windows: libusb if libusb is available.
 - IP: Don't copy packet buffer so much
 - IP: Connect via IP only?
 
 Python Bindings
 ===
 
+- Improve setters?
 - Extend tester to test more of the API
   - Maybe with expected features per camera model
 
@@ -47,4 +49,20 @@ SSH
 
 - Check other cameras
 - OpenSSL on Linux for speed? Native build for windows / osx 
- 
+- PTPIP setup (pairing and disabling encryption)
+
+Release
+===
+
+Do an initial release:
+
+- Create binaries for OSX / Linux?
+- Test with different cameras
+- 
+
+Example Scripts
+===
+
+- Timelapse (load settings, bulb/long exposure)
+- Connect multi cameras (load settings) and trigger
+- Add Autofocus and Manual options to capture.py 
