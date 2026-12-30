@@ -6,8 +6,13 @@ on:
       - main
     tags:
       - 'v*'
+  release:
+    types: [published]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -24,6 +29,7 @@ jobs:
           update: true
           install: >-
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
             mingw-w64-x86_64-meson
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-pkgconf
@@ -31,18 +37,57 @@ jobs:
       - name: Configure and build both desktop apps
         shell: msys2 {0}
         run: |
-          meson setup builddir --buildtype=release --default-library=static --wrap-mode=forcefallback
+          meson setup builddir --buildtype=release --default-library=static --wrap-mode=forcefallback -Dssh=true
           meson compile -C builddir awireinspect awiremulti
 
-      - name: Prepare build artifact
-        shell: msys2 {0}
+      - name: Package Windows apps
+        shell: pwsh
         run: |
-          mkdir -p dist
-          cp builddir/awireinspect.exe builddir/awiremulti.exe dist/
-          cp libs/libusbk/amd64/libusbK.dll dist/
-          cp docs/desktop-apps.md dist/README.md
+          $version = "dev-$env:GITHUB_RUN_NUMBER"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME -replace '^v', ''
+            if ($version -notmatch '^[0-9][0-9A-Za-z.+-]*$') { throw "Invalid release version $version" }
+          }
+          New-Item -ItemType Directory dist
+          Copy-Item builddir/awireinspect.exe, builddir/awiremulti.exe, libs/libusbk/amd64/libusbK.dll dist/
+          Copy-Item LICENSE dist/LICENSE.txt
+          Copy-Item docs/desktop-apps.md dist/README.txt
+
+          function Get-SubprojectPath($name) {
+            $entry = Get-Content "subprojects/$name.wrap" | Where-Object { $_ -match '^directory\s*=' }
+            Join-Path subprojects (ConvertFrom-StringData $entry).directory
+          }
+          Copy-Item "$(Get-SubprojectPath libssh2)/COPYING" dist/LICENSE-libssh2.txt
+          Copy-Item "$(Get-SubprojectPath mbedtls)/LICENSE" dist/LICENSE-mbedtls.txt
+          @(
+            'SDL3'
+            Get-Content "$(Get-SubprojectPath sdl3)/LICENSE.txt" -Raw -Encoding utf8
+            'libusbK'
+            Get-Content libs/libusbk/LICENSE-bsd.txt -Raw
+            'Dear ImGui and stb (MIT License)'
+            'Copyright (c) 2014-2025 Omar Cornut'
+            'Copyright (c) 2017 Sean Barrett'
+            Get-Content LICENSE | Select-Object -Skip 1
+          ) | Set-Content dist/THIRD_PARTY_LICENSES.txt -Encoding utf8
+          Compress-Archive dist/* "AlphaWire-$version-Windows-x64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: awireinspect-windows-mingw64
-          path: dist/
+          name: alphawire-windows-x64
+          path: AlphaWire-*-Windows-x64.zip
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: alphawire-windows-x64
+      - name: Attach Windows ZIP to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" AlphaWire-*-Windows-x64.zip --repo "$GITHUB_REPOSITORY" --clobber

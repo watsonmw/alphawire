@@ -14,7 +14,8 @@ Push tag to origin:
     git push origin vX.X.X
 
 
-The ```.github/workflows/pypi.yml``` workflow will automatically build and publish a new version of pyawire to PyPI when a
+The [PyPI workflow](.github/workflows/pypi.yml) will automatically build and publish a new version of pyawire to PyPI when a
 new tag is pushed to the repository.
 
-The [awireapps-windows.yml](.github/workflows/awireapps-windows.yml) workflow will build the windows UI.  Attach this to the release on Github.
+Publish a GitHub release for the tag. The [Windows workflow](.github/workflows/awireapps-windows.yml)
+will build both apps and attach `AlphaWire-X.X.X-Windows-x64.zip` automatically.
