@@ -41,11 +41,35 @@ def fetch_source(wrap, directory):
     return source
 
 
-def build_static(project, target, source, directory, args):
+def msvc_environment(platform):
+    # Use the installed MSVC toolchain for the target Python, including x86
+    # wheels built on a 64-bit runner.
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    installation = subprocess.check_output([
+        vswhere, "-latest", "-products", "*", "-requires",
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath", "-utf8",
+    ], encoding="utf-8").strip()
+    if not installation:
+        raise RuntimeError("Could not find Visual Studio with MSVC x86/x64 build tools")
+
+    vcvars = Path(installation) / "VC/Auxiliary/Build/vcvarsall.bat"
+    target = {"win32": "x86", "win-amd64": "amd64", "win-arm64": "amd64_arm64"}[platform]
+    output = subprocess.check_output(
+        f'cmd.exe /d /u /c call "{vcvars}" {target} >nul && set', encoding="utf-16le",
+    )
+    env = {}
+    for line in output.splitlines():
+        key, separator, value = line.partition("=")
+        if key and separator:
+            env[key.upper()] = value
+    return env
+
+
+def build_static(project, target, source, directory, args, env):
     build = directory / project
-    subprocess.run(["cmake", "-S", source, "-B", build, *args], check=True)
+    subprocess.run(["cmake", "-S", source, "-B", build, *args], check=True, env=env)
     subprocess.run(["cmake", "--build", build, "--config", "Release", "--target", target,
-                    "--parallel", os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "4")], check=True)
+                    "--parallel", os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "4")], check=True, env=env)
 
 
 def build_ssh(root, wheel_data=None):
@@ -59,14 +83,17 @@ def build_ssh(root, wheel_data=None):
         signature.update(path.read_bytes())
 
     platform = sysconfig.get_platform()
+    env = None
     args = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"]
     if sys.platform == "win32":
-        arch = {"win-amd64": "x64", "win32": "Win32", "win-arm64": "ARM64"}[platform]
-        # NMake and Ninja cannot select the wheel architecture with -A.
-        generator = os.environ.get("CMAKE_GENERATOR", "")
-        if not generator.startswith("Visual Studio "):
-            generator = "Visual Studio 17 2022"
-        args.extend(["-G", generator, "-A", arch])
+        generator = os.environ.get("CMAKE_GENERATOR") or "NMake Makefiles"
+        args.extend(["-G", generator])
+        if generator.startswith("Visual Studio "):
+            arch = {"win-amd64": "x64", "win32": "Win32", "win-arm64": "ARM64"}[platform]
+            args.extend(["-A", arch])
+        else:
+            env = msvc_environment(platform)
+            signature.update(env["VCTOOLSINSTALLDIR"].encode())
     elif sys.platform == "darwin":
         archs = re.findall(r"-arch\s+(\S+)", os.environ.get("ARCHFLAGS", ""))
         if archs:
@@ -87,13 +114,13 @@ def build_ssh(root, wheel_data=None):
     if not crypto.exists():
         build_static("tls-build", "mbedcrypto", tls, directory, args + [
             "-DENABLE_PROGRAMS=OFF", "-DENABLE_TESTING=OFF", "-DMBEDTLS_FATAL_WARNINGS=OFF",
-        ])
+        ], env)
     if not library.exists():
         build_static("ssh-build", "libssh2_static", ssh, directory, args + [
             "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_STATIC_LIBS=ON", "-DBUILD_TESTING=OFF",
             "-DBUILD_EXAMPLES=OFF", "-DCRYPTO_BACKEND=mbedTLS",
             f"-DMBEDTLS_INCLUDE_DIR={tls / 'include'}", f"-DMBEDCRYPTO_LIBRARY={crypto}",
-        ])
+        ], env)
 
     if wheel_data is not None:
         notices = wheel_data.setdefault("force_include", {})
