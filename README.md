@@ -22,8 +22,8 @@ It has some advantages over the official SDK / gphoto2:
 In general the C API is low level, allowing the most control and the Python API is more convenient.
 
 Platform Support:
-- Windows (Visual Studio 2018 or MinGW)
-- OSX (clang)
+- Windows (Visual Studio or MinGW)
+- macOS (clang)
 - Linux (GCC)
 
 Build Systems:
@@ -63,7 +63,7 @@ Use [Zadig](https://zadig.akeo.ie/) to switch drivers on Windows.
 
 If your device is not showing up, try updating the libusbk driver with Zadig.
 
-### OSX Backend Support
+### macOS Backend Support
 - IOKit
 - TCP/IP
 

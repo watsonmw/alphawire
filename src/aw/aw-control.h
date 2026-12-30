@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "mlib/mlib.h"
 
@@ -531,7 +531,7 @@ AW_EXPORT AwResult AwControl_PutCameraSettingsFile(AwControl* self, MMemIO* file
  *   event (but may return more than one).
  *
  *  Backend specific behavior:
- *  OSX / IOKit
+ *  macOS / IOKit
  *    Events are handled on the current runloop, if you specify a timeout of >= 0 the runloop will be
  *    ran until an event is found.  A timeout of -1 only previously processed events will be returned.
  *

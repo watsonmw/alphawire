@@ -251,6 +251,8 @@ struct AppContext {
     i64 fileDownloadTimeMillis = 0;
     size_t fileDownloadTotalBytes = 0;
     bool fileDownloadAuto = false;
+    std::string downloadDirectory;
+    bool downloadSaveFailed = false;
     std::string fileDownloadPath = "";
 
     // Events

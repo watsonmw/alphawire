@@ -1,4 +1,9 @@
+#include <mutex>
 #include <string>
+#include <SDL3/SDL_dialog.h>
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_keyboard.h>
+#include "ui/ui-image-save.h"
 #include <utility>
 #include <time.h>
 #include <SDL3/SDL_time.h>
@@ -21,6 +26,41 @@
 
 const float AUTO_PROP_REFRESH_INTERVAL_SECS = 1.0f;
 const float AUTO_EVENT_FETCH_INTERVAL_SECS = 0.05f;
+
+static std::mutex folderMutex;
+static std::string selectedFolder;
+
+static void SDLCALL DownloadFolderSelected(void*, const char* const* paths, int) {
+    if (paths && paths[0]) {
+        std::lock_guard lock(folderMutex);
+        selectedFolder = paths[0];
+    }
+}
+
+static void ShowDownloadLocation(AppContext& c) {
+    if (c.downloadDirectory.empty()) {
+        char* cwd = SDL_GetCurrentDirectory();
+        c.downloadDirectory = cwd ? cwd : ".";
+        SDL_free(cwd);
+    }
+    {
+        std::lock_guard lock(folderMutex);
+        if (!selectedFolder.empty()) {
+            c.downloadDirectory = selectedFolder;
+            selectedFolder.clear();
+            c.downloadSaveFailed = false;
+        }
+    }
+    if (ImGui::Button("Browse...")) {
+        SDL_ShowOpenFolderDialog(DownloadFolderSelected, nullptr, SDL_GetKeyboardFocus(),
+                                 c.downloadDirectory.c_str(), false);
+    }
+    ImGui::SameLine();
+    ImGui::TextWrapped("Save location: %s", c.downloadDirectory.c_str());
+    if (c.downloadSaveFailed) {
+        ImGui::TextWrapped("Could not save image. Check the save location.");
+    }
+}
 
 template<typename T>
 bool ImGuiIntInput1(const char* label, T* value, const char* format, bool isSigned, i64 min, i64 max, int base=10) {
@@ -1060,9 +1100,9 @@ static void ShowCameraControlsWindow(AppContext& c) {
         ImGui::Spacing();
         ImGui::Text("Files On Camera: %d", AwControl_GetPendingFiles(&c.aw));
         ImGui::Text("Last Download Time: %lldms (%lldms)", c.fileDownloadTotalMillis, c.fileDownloadTimeMillis);
-        ImGui::Text("Last Filename: %s", c.fileDownloadPath.c_str());
-        ImGui::SameLine();
+        ImGui::TextWrapped("Last saved: %s", c.fileDownloadPath.c_str());
         ImGui::Text("Size: %zu", c.fileDownloadTotalBytes);
+        ShowDownloadLocation(c);
 
         ImGui::Checkbox("Auto Download", &c.fileDownloadAuto);
 
@@ -1096,8 +1136,8 @@ static void ShowCameraControlsWindow(AppContext& c) {
             if (r.code != AW_RESULT_OK) {
                 MLogf("Error fetching image from camera: %04x", r);
             } else if (cii.filename.size) {
-                MLogf("Writing %.*s...", cii.filename.size, cii.filename.str);
-                MFileWriteDataFully(cii.filename.str, fileContents.mem, fileContents.size);
+                std::string path = SaveDownloadedImage(c.downloadDirectory,
+                    std::string(cii.filename.str, cii.filename.size), fileContents.mem, fileContents.size);
                 SDL_Time writeTime = 0;
                 SDL_GetCurrentTime(&writeTime);
                 c.fileDownloadTotalMillis = (writeTime - startTime) / (1000*1000);
@@ -1105,7 +1145,14 @@ static void ShowCameraControlsWindow(AppContext& c) {
                 MLogf("Total image save time %lld (dl time %lld)",
                     c.fileDownloadTotalMillis, c.fileDownloadTimeMillis);
                 c.fileDownloadTotalBytes = fileContents.size;
-                c.fileDownloadPath = cii.filename.str;
+                c.downloadSaveFailed = path.empty();
+                if (c.downloadSaveFailed) {
+                    c.fileDownloadAuto = false;
+                    MLogf("Failed to save image in %s", c.downloadDirectory.c_str());
+                } else {
+                    c.fileDownloadPath = path;
+                    MLogf("Saved %s", path.c_str());
+                }
                 MMemFree(&fileContents);
                 MStrFree(c.aw.allocator, cii.filename);
             }
