@@ -62,7 +62,11 @@ def build_ssh(root, wheel_data=None):
     args = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"]
     if sys.platform == "win32":
         arch = {"win-amd64": "x64", "win32": "Win32", "win-arm64": "ARM64"}[platform]
-        args.extend(["-A", arch])
+        # NMake and Ninja cannot select the wheel architecture with -A.
+        generator = os.environ.get("CMAKE_GENERATOR", "")
+        if not generator.startswith("Visual Studio "):
+            generator = "Visual Studio 17 2022"
+        args.extend(["-G", generator, "-A", arch])
     elif sys.platform == "darwin":
         archs = re.findall(r"-arch\s+(\S+)", os.environ.get("ARCHFLAGS", ""))
         if archs:
