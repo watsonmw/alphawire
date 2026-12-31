@@ -1,6 +1,6 @@
 # AlphaWire desktop apps
 
-The AlphaWire desktop apps are both example programs illustrating hwo to use
+The AlphaWire desktop apps are both example programs illustrating how to use
 the AlphaWire library and useful UIs for doing common tethering tasks, such
 as shooting with multiple cameras.
 

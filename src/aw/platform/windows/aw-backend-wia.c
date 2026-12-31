@@ -406,8 +406,6 @@ AwResult AwWiaDeviceList_RefreshList(AwWiaDeviceList* self, AwDeviceInfoArray* d
         deviceInfo->usbPID = pid;
         deviceInfo->backendType = AW_BACKEND_WIA;
         deviceInfo->backendId = (u32)(self->deviceList.size - 1);
-        AW_INFO_F("Found device: %.*s (%.*s)", deviceInfo->product.size, deviceInfo->product.str,
-            deviceInfo->manufacturer.size, deviceInfo->manufacturer.str);
 
 next:
         for (int j = 0; j < PROP_NUM; j++) {

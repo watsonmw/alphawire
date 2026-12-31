@@ -502,7 +502,7 @@ AwResult AwIokitDeviceList_RefreshList(AwIokitDeviceList* self, AwDeviceInfoArra
         device->product = CFStringToMStr(self->allocator, productStr);
 
         CFStringRef serialStr = (CFStringRef)CFDictionaryGetValue(props, CFSTR(kUSBSerialNumberString));
-        device->serial = CFStringToMStr(self->allocator, serialStr);
+        AwDeviceInfo_InitUsbSerial(device, self->allocator, CFStringToMStr(self->allocator, serialStr));
 
         CFNumberRef usbVersion = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("bcdUSB"));
         SInt32 usbVersionBcdVal = -1;

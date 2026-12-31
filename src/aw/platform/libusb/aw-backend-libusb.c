@@ -141,7 +141,7 @@ AwResult AwLibusbDeviceList_RefreshList(AwLibusbDeviceList* self, AwDeviceInfoAr
             AwDeviceInfo* deviceInfo = MArrayAddPtrZ(self->allocator, *devices);
             deviceInfo->manufacturer = MStrMakeCopyCStr(self->allocator, manufacturer);
             deviceInfo->product = MStrMakeCopyCStr(self->allocator, product);
-            deviceInfo->serial = MStrMakeCopyCStr(self->allocator, serial);
+            AwDeviceInfo_InitUsbSerial(deviceInfo, self->allocator, MStrMakeCopyCStr(self->allocator, serial));
             deviceInfo->usbVID = desc.idVendor;
             deviceInfo->usbPID = desc.idProduct;
             deviceInfo->usbVersion = desc.bcdUSB;
@@ -168,8 +168,6 @@ AwResult AwLibusbDeviceList_RefreshList(AwLibusbDeviceList* self, AwDeviceInfoAr
             }
             deviceInfo->locator = MStrMakeCopyCStr(self->allocator, locator);
 
-            AW_INFO_F("Found device: %.*s (%.*s)", deviceInfo->product.size, deviceInfo->product.str,
-                deviceInfo->manufacturer.size, deviceInfo->manufacturer.str);
         }
     }
 

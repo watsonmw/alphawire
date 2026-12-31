@@ -1118,6 +1118,7 @@ class AwDeviceInfo:
         self.manufacturer: str = _convert_m_str(ffi_device.manufacturer)
         self.product: str = _convert_m_str(ffi_device.product)
         self.serial: str = _convert_m_str(ffi_device.serial)
+        self.usb_serial: str = _convert_m_str(ffi_device.usbSerial)
         self.ip_address: str = _convert_m_str(ffi_device.ipAddress)
         self.mac_address: str = _convert_m_str(ffi_device.macAddress)
         self.ssh_required = bool(ffi_device.sshRequired)
@@ -2193,6 +2194,9 @@ class AwDevice:
 
     def serial(self) -> str:
         return _convert_m_str(self._ffi_device.deviceInfo.serial)
+
+    def usb_serial(self) -> str:
+        return _convert_m_str(self._ffi_device.deviceInfo.usbSerial)
 
     def __del__(self) -> None:
         self.close()

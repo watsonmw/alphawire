@@ -42,7 +42,9 @@ typedef struct AwDeviceInfo {
     AwBackendType backendType;
     MStr manufacturer;
     MStr product;
-    MStr serial; // Camera serial, can be actual serial that appears on the camera label, but is not always.
+    MStr serial; // Camera serial. Often the serial that appears on the camera label. Combine with model to uniquely id
+                 // the camera
+    MStr usbSerial; // Original USB descriptor, when available.
     MStr ipAddress;
     MStr macAddress; // IP discovery: X_MacAddress with the device UDN suffix as fallback
     u16 usbVID;
@@ -54,6 +56,9 @@ typedef struct AwDeviceInfo {
     b32 sshRequired;
     b32 pairingRequired;
 } AwDeviceInfo;
+
+// Takes ownership of the USB serial during discovery.
+void AwDeviceInfo_InitUsbSerial(AwDeviceInfo* info, MAllocator* allocator, MStr usbSerial);
 
 typedef MArray(AwDeviceInfo) AwDeviceInfoArray;
 

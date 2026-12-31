@@ -50,6 +50,7 @@ static void CopyDeviceInfo(AwDeviceList* self, const AwDeviceInfo* src, AwDevice
     dest->manufacturer = MStrMakeCopyLen(self->allocator, src->manufacturer.str, src->manufacturer.size);
     dest->product = MStrMakeCopyLen(self->allocator, src->product.str, src->product.size);
     dest->serial = MStrMakeCopyLen(self->allocator, src->serial.str, src->serial.size);
+    dest->usbSerial = MStrMakeCopyLen(self->allocator, src->usbSerial.str, src->usbSerial.size);
     dest->ipAddress = MStrMakeCopyLen(self->allocator, src->ipAddress.str, src->ipAddress.size);
     dest->macAddress = MStrMakeCopyLen(self->allocator, src->macAddress.str, src->macAddress.size);
     dest->locator = MStrMakeCopyLen(self->allocator, src->locator.str, src->locator.size);
@@ -59,6 +60,7 @@ static void FreeDeviceInfo(AwDeviceList* self, AwDeviceInfo* deviceInfo) {
     MStrFree(self->allocator, deviceInfo->manufacturer);
     MStrFree(self->allocator, deviceInfo->product);
     MStrFree(self->allocator, deviceInfo->serial);
+    MStrFree(self->allocator, deviceInfo->usbSerial);
     MStrFree(self->allocator, deviceInfo->ipAddress);
     MStrFree(self->allocator, deviceInfo->macAddress);
     MStrFree(self->allocator, deviceInfo->locator);
@@ -191,13 +193,32 @@ b32 AwDeviceList_Close(AwDeviceList* self) {
     return TRUE;
 }
 
+static void LogDevice(AwDeviceList* self, const AwDeviceInfo* info, b32 opening) {
+    b32 hasSerial = !MStrIsEmpty(info->serial);
+    b32 hasMac = !MStrIsEmpty(info->macAddress);
+    AW_INFO_F("%s %.*s %s%.*s%s%.*s%s",
+        opening ? "Opening device" : "Found device:",
+        (int)info->manufacturer.size, info->manufacturer.str ? info->manufacturer.str : "",
+        hasSerial ? " Serial: " : "", (int)info->serial.size, hasSerial ? info->serial.str : "",
+        hasMac ? " MAC: " : "", (int)info->macAddress.size, hasMac ? info->macAddress.str : "",
+        opening ? "..." : "");
+}
+
+static void LogFoundDevices(AwDeviceList* self, size_t first) {
+    for (size_t i = first; i < MArraySize(self->devices); ++i) {
+        LogDevice(self, &self->devices.data[i], FALSE);
+    }
+}
+
 b32 AwDeviceList_RefreshList(AwDeviceList* self) {
     AW_TRACE("AwDeviceList_RefreshList");
     AwDeviceList_ReleaseList(self, FALSE);
     AW_INFO("Refreshing device list...");
     MArrayEachPtr(self->backends, backend) {
         AW_INFO_F("Checking backend '%s'...", AwBackend_GetTypeAsStr(backend.p->type));
+        size_t first = MArraySize(self->devices);
         backend.p->refreshList(backend.p, &self->devices);
+        LogFoundDevices(self, first);
     }
     return TRUE;
 }
@@ -223,9 +244,11 @@ b32 AwDeviceList_PollUpdates(AwDeviceList* self) {
         if (backend.p->isRefreshingList && backend.p->pollListUpdates) {
             if (backend.p->isRefreshingList(backend.p)) {
                 AW_TRACE_F("PollListUpdates for backend '%s'...", AwBackend_GetTypeAsStr(backend.p->type));
-                if (backend.p->pollListUpdates(backend.p,  &self->devices)) {
+                size_t first = MArraySize(self->devices);
+                if (backend.p->pollListUpdates(backend.p, &self->devices)) {
                     ret = TRUE;
                 }
+                LogFoundDevices(self, first);
             }
         }
     }
@@ -245,8 +268,7 @@ b32 AwDeviceList_IsRefreshingList(AwDeviceList* self) {
 AwResult AwDeviceList_OpenDeviceWithParams(AwDeviceList* self, AwDeviceInfo* deviceInfo,
                                            void* backendParams, AwDevice** deviceOut) {
     AW_TRACE("AwDeviceList_OpenDevice");
-    AW_INFO_F("Opening device %.*s (%.*s)...", deviceInfo->product.size, deviceInfo->product.str,
-        deviceInfo->manufacturer.size, deviceInfo->manufacturer.str);
+    LogDevice(self, deviceInfo, TRUE);
 
     AwBackend* backend = AwDeviceList_GetBackend(self, deviceInfo->backendType);
     if (backend == NULL) {

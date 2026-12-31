@@ -229,6 +229,7 @@ typedef struct {
     MStr manufacturer;
     MStr product;
     MStr serial;
+    MStr usbSerial;
     MStr ipAddress;
     MStr macAddress;
     u16 usbVID;

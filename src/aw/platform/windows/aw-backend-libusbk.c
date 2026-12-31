@@ -415,7 +415,8 @@ AwResult AwUsbkDeviceList_RefreshList(AwUsbkBackend* self, AwDeviceInfoArray* de
                         device->product = WinUtils_BSTRWithSizeToUTF8(self->allocator, wideString, length/2);
                         device->usbVID = deviceInfo->Common.Vid;
                         device->usbPID = deviceInfo->Common.Pid;
-                        device->serial = MStrMakeCopyCStr(self->allocator, deviceInfo->SerialNumber);
+                        AwDeviceInfo_InitUsbSerial(device, self->allocator,
+                            MStrMakeCopyCStr(self->allocator, deviceInfo->SerialNumber));
                         device->usbVersion = deviceDescriptor.bcdUSB;
                         char locator[KLST_STRING_MAX_LEN + 10];
                         int locatorSize = snprintf(locator, sizeof(locator), "libusbk:%s",
@@ -424,8 +425,6 @@ AwResult AwUsbkDeviceList_RefreshList(AwUsbkBackend* self, AwDeviceInfoArray* de
                             device->locator = MStrMakeCopyLen(self->allocator, locator, (u32)locatorSize);
                         }
 
-                        AW_INFO_F("Found device: %.*s (%.*s)", device->product.size, device->product.str,
-                            device->manufacturer.size, device->manufacturer.str);
                     } else {
                         AW_ERROR("Error getting product string descriptor");
                     }
