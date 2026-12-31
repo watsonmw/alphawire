@@ -136,7 +136,7 @@ typedef struct {
     #include <pthread.h>
     typedef struct { pthread_rwlock_t m; } MRWLock;
 #elif defined(_WIN32)
-    typedef struct { int m; } MRWLock;
+    typedef struct { void* m; } MRWLock;
 #endif
 #endif
 
