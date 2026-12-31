@@ -36,12 +36,64 @@ Build Systems:
 
 ## Desktop apps
 
+[Download the latest desktop apps for Windows x64](https://github.com/watsonmw/alphawire/releases/latest).
+
 | App | Use it to |
 | --- | --- |
 | `awiremulti` | Preview multiple cameras in a grid, trigger their shutters together, and group downloads by capture. |
 | `awireinspect` | Control one camera, inspect PTP properties and events, and troubleshoot PTP controls and connections. |
 
-See the [desktop app guide](docs/desktop-apps.md) for build commands, camera setup and file locations.
+See the [desktop app guide](docs/desktop-apps.md) for further info.
+
+
+## Python
+
+Install the [Python package](https://pypi.org/project/awire/):
+
+```bash
+pip install awire
+```
+
+With a Sony camera connected, this discovers the first camera, takes a picture, and saves it in the current directory:
+
+```python
+from pathlib import Path
+import time
+
+import awire
+
+devices = awire.AwDeviceList()
+try:
+    if not devices.open():
+        raise RuntimeError("Could not open camera backends")
+    if not devices.refresh():
+        raise RuntimeError("Camera discovery failed")
+    while devices.is_refreshing():
+        if len(devices) > 0:
+            break
+        devices.poll_updates()
+        time.sleep(0.1)
+    if not devices:
+        raise RuntimeError("No camera found")
+
+    device, result = devices.open_device(devices[0])
+    if device is None:
+        raise RuntimeError(f"Could not open camera: {result.code.name}")
+    control = device.open_control()
+    result = control.connect()
+    if result.code != awire.AwResultCode.OK:
+        raise RuntimeError(f"Could not connect to camera: {result.code.name}")
+    image = control.capture_and_download()
+    if image is None:
+        raise RuntimeError("Capture or download failed")
+
+    filename = "capture" + (Path(image.filename).suffix or ".jpg")
+    Path(filename).write_bytes(image.data)
+finally:
+    devices.close()
+```
+
+See [Python examples](pyawire/examples/) for more usage.
 
 ## Library Features
 
@@ -56,12 +108,13 @@ See the [desktop app guide](docs/desktop-apps.md) for build commands, camera set
 
 ### Windows Backend Support
 - WIA (Windows Image Acquisition)
-- libusbk
+- libusbK
 - TCP/IP
 
-Use [Zadig](https://zadig.akeo.ie/) to switch drivers on Windows.
+WIA is often the default if you just plug a camera in, but libusbK is faster and has less
+issues.  Use [Zadig](https://zadig.akeo.ie/) to switch drivers on Windows.
 
-If your device is not showing up, try updating the libusbk driver with Zadig.
+If your device is not showing up, try updating the libusbK driver with Zadig.
 
 ### macOS Backend Support
 - IOKit
