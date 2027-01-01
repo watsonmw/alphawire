@@ -175,12 +175,6 @@ enum LiveViewClickAction {
     LiveViewClickAction_MAGNIFY = 2,
 };
 
-enum LiveViewOverlayMode {
-    LiveViewOverlayMode_NONE = 0,
-    LiveViewOverlayMode_X = 1,
-    LiveViewOverlayMode_CROSSHAIR = 2,
-};
-
 struct AppContext {
     MAllocator* deviceListAllocator = NULL;
     MAllocator* autoReleasePool = NULL;
@@ -223,10 +217,10 @@ struct AppContext {
     double liveViewLastTime = 0.;
     MMemIO liveViewImage{};
     AwLiveViewFrames liveViewFrames{};
+    LiveViewOverlay overlay{};
     ImTextureID liveViewImageGLId = 0;
     i32 liveViewImageWidth = 0;
     i32 liveViewImageHeight = 0;
-    bool liveFocusOverlay = true;
     bool osdEnabled = false;
     bool osdCaptured = false;
     MMemIO osdImage{};
@@ -234,9 +228,6 @@ struct AppContext {
     i32 osdImageWidth = 0;
     i32 osdImageHeight = 0;
     i32 liveViewClickAction = LiveViewClickAction_NONE;
-    i32 liveViewOverlayMode = LiveViewOverlayMode_NONE;
-    float liveViewOverlayColor[3] = { 0, 255, 0 };
-    float liveViewOverlayThickness = 0.8f;
 
     // Remote buttons press features available for current device
     bool remoteButtonsEnabled = false;

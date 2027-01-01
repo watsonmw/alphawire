@@ -13,6 +13,7 @@
 
 #include "ui/ui-ptp-inspect.h"
 #include "ui/ui-main.h"
+#include "ui/ui-focus-position.h"
 #include "ui/ui-live-view.h"
 
 #include "aw/aw-control.h"
@@ -55,6 +56,8 @@ static void ShowDownloadLocation(AppContext& c) {
         SDL_ShowOpenFolderDialog(DownloadFolderSelected, nullptr, SDL_GetKeyboardFocus(),
                                  c.downloadDirectory.c_str(), false);
     }
+    ImGui::SameLine();
+    UiOpenCaptureDirectoryButton(c.downloadDirectory);
     ImGui::SameLine();
     ImGui::TextWrapped("Save location: %s", c.downloadDirectory.c_str());
     if (c.downloadSaveFailed) {
@@ -946,7 +949,7 @@ static void ShowCameraControlsWindow(AppContext& c) {
 
         ImGui::SameLine();
         ImGui::BeginDisabled(!c.liveViewOpen);
-        ImGui::Checkbox("Show Focus", &c.liveFocusOverlay);
+        ImGui::Checkbox("Show Focus", &c.overlay.liveFocusOverlay);
         ImGui::EndDisabled();
 
         if (!c.liveViewOpen) {
@@ -964,17 +967,7 @@ static void ShowCameraControlsWindow(AppContext& c) {
             }
         }
 
-        ImGui::PushID("overlayAction");
-        ImGui::Text("Overlay:");
-        ImGui::SameLine();
-        ImGui::RadioButton("None", &c.liveViewOverlayMode, LiveViewOverlayMode_NONE); ImGui::SameLine();
-        ImGui::RadioButton("X", &c.liveViewOverlayMode, LiveViewOverlayMode_X); ImGui::SameLine();
-        ImGui::RadioButton("Crosshair", &c.liveViewOverlayMode, LiveViewOverlayMode_CROSSHAIR); ImGui::SameLine();
-        ImGui::ColorEdit3("##Color", c.liveViewOverlayColor, ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_NoInputs);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(150.0f);
-        ImGui::SliderFloat("##Size", &c.liveViewOverlayThickness, 0.1f, 20.0f, "%0.2f");
-        ImGui::PopID();
+        LiveViewOverlayControls(c.overlay);
 
         bool touchEnabled = AwControl_PropertyEnabledByCode(&c.aw, DPC_REMOTE_TOUCH_ENABLED);
         bool focusMagnifyEnabled = AwControl_SupportsProperty(&c.aw, DPC_FOCUS_MAGNIFY);
@@ -1091,8 +1084,10 @@ static void ShowCameraControlsWindow(AppContext& c) {
         }
 
         ImGuiShowPropertyText(c, DPC_FOCAL_DISTANCE_METER);
-        ImGuiShowPropertyText(c, DPC_FOCUS_POSITION);
-        ImGuiShowPropertyText(c, DPC_FOCUS_POSITION_ABS);
+        auto position = FocusPositionText(c.aw);
+        if (!position.empty()) {
+            ImGui::TextUnformatted(position.c_str());
+        }
     }
 
     ImGui::Spacing();

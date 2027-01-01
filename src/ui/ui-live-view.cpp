@@ -1,4 +1,10 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include "ui-live-view.h"
+
+#include <algorithm>
 
 #include "imgui.h"
 #include "imgui_impl_opengl3_loader.h"
@@ -82,6 +88,27 @@ void UiPtpTextureRelease(ImTextureID* outTexture) {
     }
 }
 
+void LiveViewOverlayControls(LiveViewOverlay& overlay) {
+    ImGui::PushID("overlayAction");
+    ImGui::SeparatorText("Overlay");
+    static const char* guides[] = {
+        "None", "X", "Crosshair", "Rule of thirds", "Golden ratio grid", "Center circle", "Safe frame"
+    };
+    ImGui::SetNextItemWidth(260);
+    ImGui::Combo("##Guide", &overlay.liveViewOverlayMode, guides, IM_ARRAYSIZE(guides));
+    if (overlay.liveViewOverlayMode != LiveViewOverlayMode_NONE) {
+        ImGui::ColorEdit3("Color", overlay.liveViewOverlayColor, ImGuiColorEditFlags_NoInputs);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::SliderFloat("Thickness", &overlay.liveViewOverlayThickness, 0.1f, 20.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        if (float* size = overlay.SizePercent()) {
+            ImGui::SetNextItemWidth(195);
+            ImGui::SliderFloat("Size", size, 1.f, 100.f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp);
+        }
+    }
+    ImGui::PopID();
+}
+
 void UiPtpLiveViewShow(AppContext& c) {
     ImGui::SetNextWindowPos(ImVec2(910, 0), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(1000, 660), ImGuiCond_FirstUseEver);
@@ -141,78 +168,9 @@ void UiPtpLiveViewShow(AppContext& c) {
             ImGui::Image(c.osdImageGLId, ImVec2(renderWidth, renderHeight));
         }
 
-        // Indicate detected focus frames
-        if (c.liveFocusOverlay && MArraySize(c.liveViewFrames.focus.frames)) {
-            ImDrawList *drawList = ImGui::GetWindowDrawList();
-            ImVec2 windowPos = ImGui::GetWindowPos();
-
-            MArrayEachPtr(c.liveViewFrames.focus.frames, it) {
-                const auto& frame = it.p;
-
-                f32 x = frame->x / (f32)c.liveViewFrames.focus.xDenominator;
-                f32 y = frame->y / (f32)c.liveViewFrames.focus.yDenominator;
-                f32 w = frame->width / (f32)c.liveViewFrames.focus.xDenominator;
-                f32 h = frame->height / (f32)c.liveViewFrames.focus.yDenominator;
-
-                x *= renderWidth;
-                y *= renderHeight;
-                w *= renderWidth * .5;
-                h *= renderHeight * .5;
-
-                ImVec2 rectMin(windowPos.x + imagePos.x + x - w, windowPos.y + imagePos.y + y - h);
-                ImVec2 rectMax(windowPos.x + imagePos.x + x + w, windowPos.y + imagePos.y + y + h);
-
-                ImU32 colour = IM_COL32(0, 255, 0, 255);
-                if (frame->focusFrameState == SD_Focused) {
-                    colour = IM_COL32(0, 255, 0, 255);
-                } else if (frame->focusFrameState == SD_NotFocused) {
-                    colour = IM_COL32(255, 0, 0, 255);
-                } else {
-                    colour = IM_COL32(255, 255, 255, 255);
-                }
-
-                float cornerLength = 10.0f;
-                if (w > cornerLength && h > cornerLength) {
-                    DrawRectCorners(drawList, rectMin, rectMax, colour, 2.0f, cornerLength);
-                } else {
-                    drawList->AddRect(rectMin, rectMax, colour, 0.0f, 0, 2.0f);
-                }
-            }
-        }
-
-        // Draw overlay if any
-        if (c.liveViewOverlayMode != LiveViewOverlayMode_NONE) {
-            ImDrawList *drawList = ImGui::GetWindowDrawList();
-            ImVec2 windowPos = ImGui::GetWindowPos();
-            ImU32 overlayOutlineColor = ImColor(0, 0, 0);
-            ImU32 overlayMainColor = ImColor(c.liveViewOverlayColor[0], c.liveViewOverlayColor[1], c.liveViewOverlayColor[2]);
-            float thickness = c.liveViewOverlayThickness;
-            float outlineThickness = thickness +  0.5f;
-
-            ImVec2 topLeft(windowPos.x + imagePos.x, windowPos.y + imagePos.y);
-            ImVec2 topRight(windowPos.x + imagePos.x + renderWidth, windowPos.y + imagePos.y);
-            ImVec2 bottomLeft(windowPos.x + imagePos.x, windowPos.y + imagePos.y + renderHeight);
-            ImVec2 bottomRight(windowPos.x + imagePos.x + renderWidth, windowPos.y + imagePos.y + renderHeight);
-            ImVec2 center(windowPos.x + imagePos.x + renderWidth * 0.5f, windowPos.y + imagePos.y + renderHeight * 0.5f);
-
-            if (c.liveViewOverlayMode == LiveViewOverlayMode_CROSSHAIR) {
-                float crosshairLen = renderHeight * 0.05f;
-                drawList->AddLine(ImVec2(center.x, center.y - crosshairLen),
-                    ImVec2(center.x, center.y + crosshairLen), overlayOutlineColor, outlineThickness);
-                drawList->AddLine(ImVec2(center.x - crosshairLen, center.y),
-                    ImVec2(center.x + crosshairLen, center.y), overlayOutlineColor, outlineThickness);
-                drawList->AddLine(ImVec2(center.x, center.y - crosshairLen),
-                    ImVec2(center.x, center.y + crosshairLen), overlayMainColor, thickness);
-                drawList->AddLine(ImVec2(center.x - crosshairLen, center.y),
-                    ImVec2(center.x + crosshairLen, center.y), overlayMainColor, thickness);
-            } else if (c.liveViewOverlayMode == LiveViewOverlayMode_X) {
-                drawList->AddLine(topLeft, bottomRight, overlayOutlineColor, outlineThickness);
-                drawList->AddLine(topRight, bottomLeft, overlayOutlineColor, outlineThickness);
-                drawList->AddLine(topLeft, bottomRight, overlayMainColor, thickness);
-                drawList->AddLine(topRight, bottomLeft, overlayMainColor, thickness);
-            }
-        }
-
+        ImVec2 windowPos = ImGui::GetWindowPos();
+        DrawLiveViewOverlay(c.overlay, c.liveViewFrames, ImVec2(windowPos.x + imagePos.x, windowPos.y + imagePos.y),
+                            renderWidth, renderHeight);
         // Check if mouse is clicked over window
         if (ImGui::IsWindowHovered()) {
             if (ImGui::IsMouseClicked(0, false)) {
@@ -277,4 +235,96 @@ void UiPtpLiveViewShow(AppContext& c) {
 
     ImGui::End();
     ImGui::PopStyleVar();
+}
+
+void DrawLiveViewOverlay(const LiveViewOverlay& c, const AwLiveViewFrames& frames,
+                         ImVec2 imagePos, float renderWidth, float renderHeight) {
+    // Indicate detected focus frames
+    if (c.liveFocusOverlay && frames.focus.xDenominator && frames.focus.yDenominator && MArraySize(frames.focus.frames)) {
+        ImDrawList *drawList = ImGui::GetWindowDrawList();
+
+        for (size_t i = 0; i < MArraySize(frames.focus.frames); ++i) {
+            const auto* frame = &frames.focus.frames.data[i];
+
+            f32 x = frame->x / (f32)frames.focus.xDenominator;
+            f32 y = frame->y / (f32)frames.focus.yDenominator;
+            f32 w = frame->width / (f32)frames.focus.xDenominator;
+            f32 h = frame->height / (f32)frames.focus.yDenominator;
+
+            x *= renderWidth;
+            y *= renderHeight;
+            w *= renderWidth * .5;
+            h *= renderHeight * .5;
+
+            ImVec2 rectMin(imagePos.x + x - w, imagePos.y + y - h);
+            ImVec2 rectMax(imagePos.x + x + w, imagePos.y + y + h);
+
+            ImU32 colour = IM_COL32(0, 255, 0, 255);
+            if (frame->focusFrameState == SD_Focused) {
+                colour = IM_COL32(0, 255, 0, 255);
+            } else if (frame->focusFrameState == SD_NotFocused) {
+                colour = IM_COL32(255, 0, 0, 255);
+            } else {
+                colour = IM_COL32(255, 255, 255, 255);
+            }
+
+            float cornerLength = 10.0f;
+            if (w > cornerLength && h > cornerLength) {
+                DrawRectCorners(drawList, rectMin, rectMax, colour, 2.0f, cornerLength);
+            } else {
+                drawList->AddRect(rectMin, rectMax, colour, 0.0f, 0, 2.0f);
+            }
+        }
+    }
+
+    if (c.liveViewOverlayMode == LiveViewOverlayMode_NONE) {
+        return;
+    }
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    ImVec2 end(imagePos.x + renderWidth, imagePos.y + renderHeight);
+    ImVec2 center(imagePos.x + renderWidth * 0.5f, imagePos.y + renderHeight * 0.5f);
+    float shortSide = std::min(renderWidth, renderHeight);
+    ImU32 foreground = ImColor(c.liveViewOverlayColor[0], c.liveViewOverlayColor[1], c.liveViewOverlayColor[2]);
+
+    // Draw the whole outline before the foreground so intersections stay clean.
+    draw->PushClipRect(imagePos, end, true);
+    for (int pass = 0; pass < 2; ++pass) {
+        ImU32 color = pass == 0 ? IM_COL32_BLACK : foreground;
+        float thickness = c.liveViewOverlayThickness + (pass == 0 ? 0.5f : 0.f);
+        switch (c.liveViewOverlayMode) {
+            case LiveViewOverlayMode_X:
+                draw->AddLine(imagePos, end, color, thickness);
+                draw->AddLine(ImVec2(end.x, imagePos.y), ImVec2(imagePos.x, end.y), color, thickness);
+                break;
+            case LiveViewOverlayMode_CROSSHAIR: {
+                float arm = shortSide * c.crosshairSize / 200.f;
+                draw->AddLine(ImVec2(center.x - arm, center.y), ImVec2(center.x + arm, center.y), color, thickness);
+                draw->AddLine(ImVec2(center.x, center.y - arm), ImVec2(center.x, center.y + arm), color, thickness);
+                break;
+            }
+            case LiveViewOverlayMode_THIRDS:
+            case LiveViewOverlayMode_GOLDEN_RATIO: {
+                float inset = c.liveViewOverlayMode == LiveViewOverlayMode_THIRDS ? 1.f / 3.f : 0.381966f;
+                for (float fraction : {inset, 1.f - inset}) {
+                    float x = imagePos.x + fraction * renderWidth;
+                    float y = imagePos.y + fraction * renderHeight;
+                    draw->AddLine(ImVec2(x, imagePos.y), ImVec2(x, end.y), color, thickness);
+                    draw->AddLine(ImVec2(imagePos.x, y), ImVec2(end.x, y), color, thickness);
+                }
+                break;
+            }
+            case LiveViewOverlayMode_CIRCLE:
+                draw->AddCircle(center, shortSide * c.circleSize / 200.f, color, 0, thickness);
+                break;
+            case LiveViewOverlayMode_SAFE_FRAME: {
+                float w = renderWidth * c.safeFrameSize / 200.f;
+                float h = renderHeight * c.safeFrameSize / 200.f;
+                draw->AddRect(ImVec2(center.x - w, center.y - h), ImVec2(center.x + w, center.y + h),
+                              color, 0, 0, thickness);
+                break;
+            }
+        }
+    }
+    draw->PopClipRect();
 }

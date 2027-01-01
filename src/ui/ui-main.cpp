@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstring>
 #include "mlib/mlib.h"
 #include "mlib/marena.h"
 
@@ -24,6 +25,43 @@
 
 #include "ui-main.h"
 
+
+static std::string FolderUrl(const std::string& directory) {
+    std::string url = "file://";
+#ifdef _WIN32
+    if (directory.starts_with("\\\\")) {
+        url = "file:";
+    } else {
+        url += '/';
+    }
+#endif
+    constexpr char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : directory) {
+#ifdef _WIN32
+        if (c == '\\') {
+            c = '/';
+        }
+#endif
+        if (SDL_isalnum(c) || std::strchr("/:-._~", c)) {
+            url += c;
+        } else {
+            url += '%';
+            url += hex[c >> 4];
+            url += hex[c & 15];
+        }
+    }
+    return url;
+}
+
+void UiOpenCaptureDirectoryButton(const std::string& directory) {
+    if (ImGui::Button("Open...")) {
+        if (!SDL_CreateDirectory(directory.c_str()) || !SDL_OpenURL(FolderUrl(directory).c_str())) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Cannot open capture directory",
+                                     SDL_GetError(), SDL_GetKeyboardFocus());
+        }
+    }
+    ImGui::SetItemTooltip("Open the current capture directory");
+}
 
 void UiCleanup(MAllocator& allocator, MArena& autoReleasePool) {
     SDL_Quit();
@@ -149,6 +187,7 @@ int UiRun(const char* title, UiApplication& app) {
     //io.Fonts->AddFontFromFileTTF("../../misc/fonts/Cousine-Regular.ttf", 15.0f);
     //ImFont* font = io.Fonts->AddFontFromFileTTF("c:\\Windows\\Fonts\\ArialUni.ttf", 18.0f, nullptr, io.Fonts->GetGlyphRangesJapanese());
     //IM_ASSERT(font != nullptr);
+    app.InitFonts();
 
 #ifndef AW_ENABLE_WIA
     app.Init(&allocator, &autoReleasePool.alloc);

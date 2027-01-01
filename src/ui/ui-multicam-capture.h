@@ -25,6 +25,16 @@ inline std::string CaptureTimestamp() {
     return stamp;
 }
 
+struct CaptureTarget {
+    std::string stamp;
+    std::string directory{};
+    int digits = 4;
+
+    std::string Folder() const {
+        return directory + "/" + stamp;
+    }
+};
+
 // One entry per stable device locator, retained across disconnects. Only the
 // camera worker touches the transfer queue. The UI shares settings and status.
 struct CameraCaptures {
@@ -38,12 +48,16 @@ struct CameraCaptures {
 
     CameraCaptures(size_t index, const std::string& startup) {
         std::snprintf(name, sizeof(name), "Camera%02zu", index);
-        batches.push_back({startup});
+        batches.push_back({{startup}});
     }
 
     // The camera exposes a FIFO, not a shutter ID. Freeze the number of files
     // already waiting before assigning future files to the new press.
-    void StartBatch(const std::string& stamp, int pending) {
+    void StartBatch(const CaptureTarget& target, int pending) {
+        // Keep the same per-camera file counter throughout a timed run.
+        if (!target.directory.empty() && batches.back().target.stamp == target.stamp) {
+            return;
+        }
         if (!retry.empty()) {
             ++pending;
         }
@@ -55,7 +69,7 @@ struct CameraCaptures {
         } else {
             batches.pop_back();
         }
-        batches.push_back({stamp});
+        batches.push_back({target});
     }
 
     static bool ValidName(const std::string& value) {
@@ -78,12 +92,13 @@ struct CameraCaptures {
             if (!automatic && !manual && retry.empty()) {
                 return Transfer::Idle;
             }
-            root = directory;
+            const auto& target = batches.front().target;
+            root = target.directory.empty() ? directory : target.directory;
             prefix = name;
         }
         if (!ValidName(prefix)) return Error("Set a valid camera name");
         auto& batch = batches.front();
-        std::string folder = root + "/" + batch.stamp;
+        std::string folder = root + "/" + batch.target.stamp;
         if (root.empty() || !SDL_CreateDirectory(folder.c_str())) {
             return Error("Cannot create capture directory");
         }
@@ -136,7 +151,7 @@ struct CameraCaptures {
 
 private:
     struct Batch {
-        std::string stamp;
+        CaptureTarget target;
         int remaining = 0;
         unsigned next = 1;
     };
@@ -148,7 +163,7 @@ private:
                    const u8* data, size_t size, std::string& filename) {
         for (;;) {
             char suffix[32];
-            std::snprintf(suffix, sizeof(suffix), "_%04u.", batch.next);
+            std::snprintf(suffix, sizeof(suffix), "_%0*u.", batch.target.digits, batch.next);
             filename = prefix + suffix + extension;
             std::string path = folder + "/" + filename;
             // Exclusive creation also protects against duplicate camera names.

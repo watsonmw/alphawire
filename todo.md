@@ -43,12 +43,11 @@ Documentation
 - Settings needed to connect to camera.
 - PTP/IP setup (pairing and Access Authentication)
 
-
 SSH
 ===
 
 - Check other cameras
-- OpenSSL on Linux for speed? Native build for windows / osx 
+- OpenSSL on Linux for speed? Native build for Windows / macOS
 - PTPIP setup (pairing and disabling encryption)
 
 Release
@@ -56,9 +55,8 @@ Release
 
 Do an initial release:
 
-- Create binaries for OSX / Linux?
+- Create binaries for macOS / Linux?
 - Test with different cameras
-- 
 
 Example Scripts
 ===
